@@ -1,0 +1,75 @@
+{
+    "geode": "6.0.0",
+    "gd": {
+        "win": "2.2091"
+    },
+    "version": "v0.1.0",
+    "id": "artem.geode_proxy",
+    "name": "Geode Internet Proxy",
+    "developer": "artem",
+    "description": "Applies a configurable proxy and HTTP version to Geode WebRequest traffic, including mod downloads and logos.",
+    "links": {
+        "homepage": "https://github.com/Sk0vorodka/geode-proxy-ci",
+        "source": "https://github.com/Sk0vorodka/geode-proxy-ci"
+    },
+    "issues": {
+        "info": "Report problems on the GitHub issue tracker.",
+        "url": "https://github.com/Sk0vorodka/geode-proxy-ci/issues"
+    },
+    "tags": [
+        "online",
+        "utility"
+    ],
+    "settings": {
+        "enabled": {
+            "type": "bool",
+            "name": "Enable proxy",
+            "default": true
+        },
+        "proxy-address": {
+            "type": "string",
+            "name": "Proxy address",
+            "description": "Hostname or IP address of the HTTP/SOCKS proxy. Leave empty to disable it without changing other settings.",
+            "default": "201.8.87.101"
+        },
+        "proxy-port": {
+            "type": "int",
+            "name": "Proxy port",
+            "default": 53,
+            "min": 1,
+            "max": 65535
+        },
+        "proxy-type": {
+            "type": "string",
+            "name": "Proxy type",
+            "default": "HTTP",
+            "one-of": ["HTTP", "HTTPS", "HTTPS2", "SOCKS4", "SOCKS4A", "SOCKS5", "SOCKS5H"]
+        },
+        "tunneling": {
+            "type": "bool",
+            "name": "HTTP tunneling (CONNECT)",
+            "default": true
+        },
+        "certificate-verification": {
+            "type": "bool",
+            "name": "Verify certificates",
+            "default": true
+        },
+        "proxy-username": {
+            "type": "string",
+            "name": "Proxy username (optional)",
+            "default": ""
+        },
+        "proxy-password": {
+            "type": "string",
+            "name": "Proxy password (optional)",
+            "default": ""
+        },
+        "force-http1": {
+            "type": "bool",
+            "name": "Force HTTP/1.1",
+            "description": "Use HTTP/1.1 for intercepted requests. Useful on networks where HTTP/2 stalls.",
+            "default": true
+        }
+    }
+}

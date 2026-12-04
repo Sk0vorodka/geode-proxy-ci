@@ -1,0 +1,16 @@
+version: 1.0.{build}
+image: Visual Studio 2022
+
+build: off
+test: off
+
+cache:
+  - C:\route-pilot-tools -> appveyor.yml
+
+build_script:
+  - ps: ./scripts/ci-build.ps1 -PrepareOnly
+  - ps: ./scripts/ci-build.ps1
+
+artifacts:
+  - path: artifacts/
+    name: geode-proxy
