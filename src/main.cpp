@@ -44,7 +44,7 @@ $on_mod(Loaded) {
     // This is Geode's supported interception point for requests made by the
     // loader and other mods. Settings are read per request, so changes apply
     // immediately without restarting the game.
-    WebRequestInterceptEvent().listen([](std::string_view, web::WebRequest& request) {
+    web::WebRequestInterceptEvent().listen([](std::string_view, web::WebRequest& request) {
         configureRequest(request);
         return ListenerResult::Propagate;
     }, Priority::VeryEarly).leak();
