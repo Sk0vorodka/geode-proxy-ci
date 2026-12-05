@@ -3,6 +3,10 @@
 #include <Geode/Geode.hpp>
 #include <Geode/utils/web.hpp>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 using namespace geode::prelude;
 
 namespace {
@@ -19,8 +23,33 @@ web::ProxyType toGeode(ProxyKind kind) {
     return web::ProxyType::HTTP;
 }
 
+void applyProcessEnvironment(Mod* mod) {
+#ifdef _WIN32
+    const bool enabled = mod->getSettingValue<bool>("enabled");
+    const auto address = mod->getSettingValue<std::string>("proxy-address");
+    std::string url;
+    if (enabled && !address.empty()) {
+        const auto kind = proxyKindFromString(mod->getSettingValue<std::string>("proxy-type"))
+            .value_or(ProxyKind::HTTP);
+        if (address.find("://") != std::string::npos) {
+            url = address;
+        } else {
+            url = std::string(proxyScheme(kind)) + "://" + address + ":" +
+                std::to_string(mod->getSettingValue<int>("proxy-port"));
+        }
+    }
+    // Native cURL (including music downloads) reads these variables for each
+    // request. WebRequest additionally receives explicit ProxyOpts below.
+    SetEnvironmentVariableA("HTTP_PROXY", url.c_str());
+    SetEnvironmentVariableA("HTTPS_PROXY", url.c_str());
+    SetEnvironmentVariableA("ALL_PROXY", url.c_str());
+    SetEnvironmentVariableA("NO_PROXY", "");
+#endif
+}
+
 void configureRequest(web::WebRequest& request) {
     auto mod = Mod::get();
+    applyProcessEnvironment(mod);
     if (!mod->getSettingValue<bool>("enabled")) return;
     if (mod->getSettingValue<bool>("force-http1")) {
         request.version(web::HttpVersion::VERSION_1_1);
@@ -41,6 +70,7 @@ void configureRequest(web::WebRequest& request) {
 }
 
 $on_mod(Loaded) {
+    applyProcessEnvironment(Mod::get());
     // This is Geode's supported interception point for requests made by the
     // loader and other mods. Settings are read per request, so changes apply
     // immediately without restarting the game.

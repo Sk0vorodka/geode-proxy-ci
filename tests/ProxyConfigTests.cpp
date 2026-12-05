@@ -15,5 +15,12 @@ int main() {
     CHECK(proxyKindFromString("SOCKS5H") == ProxyKind::SOCKS5H);
     CHECK(!proxyKindFromString("SOCKS6").has_value());
     CHECK(!proxyKindFromString("").has_value());
+    CHECK(proxyScheme(ProxyKind::HTTP) == "http");
+    CHECK(proxyScheme(ProxyKind::HTTPS) == "https");
+    CHECK(proxyScheme(ProxyKind::HTTPS2) == "https");
+    CHECK(proxyScheme(ProxyKind::SOCKS4) == "socks4");
+    CHECK(proxyScheme(ProxyKind::SOCKS4A) == "socks4a");
+    CHECK(proxyScheme(ProxyKind::SOCKS5) == "socks5");
+    CHECK(proxyScheme(ProxyKind::SOCKS5H) == "socks5h");
     std::cout << "All Geode proxy configuration tests passed\n";
 }
