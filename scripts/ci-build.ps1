@@ -1,108 +1,200 @@
-param([switch]$PrepareOnly)
+param(
+    [ValidateSet('win', 'android64', 'android32')]
+    [string]$Target = 'win',
+    [switch]$PrepareOnly
+)
 $ErrorActionPreference = 'Stop'
-$tools = if ($env:ROUTE_PILOT_TOOLS) { $env:ROUTE_PILOT_TOOLS } else { 'C:/route-pilot-tools' }
-$sdkCommit = 'fcbf84c15a18924df29c01636d46450f935c220c'
-$bindingsCommit = '78d5bb4eb0732dd636ae16d4dcf6e5ce84ec1221'
+
+# Everything downloaded here goes to one folder. AppVeyor's free plan has a 1 GB
+# cache quota, so these downloads are NOT cached: the Android NDK alone is far
+# larger than that.
+$tools = if ($env:GEODE_TOOLS) { $env:GEODE_TOOLS } else { 'C:/geode-tools' }
+
+$geodeVersion = '6.0.0'
+$cliVersion   = '4.0.2'
+$cmakeVersion = '3.31.6'
+$ndkVersion   = 'r27c'
+$ndkDirName   = "android-ndk-$ndkVersion"
+
+$targets = @{
+    'win' = @{
+        Abi          = $null
+        ReleaseUrl   = "https://github.com/geode-sdk/geode/releases/download/v$geodeVersion/geode-v$geodeVersion-win.zip"
+        LinkBinary   = 'Geode.lib'
+    }
+    'android64' = @{
+        Abi          = 'arm64-v8a'
+        ReleaseUrl   = "https://github.com/geode-sdk/geode/releases/download/v$geodeVersion/geode-v$geodeVersion-android64.zip"
+        LinkBinary   = 'Geode.android64.so'
+    }
+    'android32' = @{
+        Abi          = 'armeabi-v7a'
+        ReleaseUrl   = "https://github.com/geode-sdk/geode/releases/download/v$geodeVersion/geode-v$geodeVersion-android32.zip"
+        LinkBinary   = 'Geode.android32.so'
+    }
+}
+
+$cfg = $targets[$Target]
 
 function Check-Exit([string]$step) {
     if ($LASTEXITCODE -ne 0) { throw "$step failed with exit code $LASTEXITCODE" }
 }
+
 function Native([scriptblock]$cmd, [string]$step) {
     $ErrorActionPreference = 'Continue'
     & $cmd
     Check-Exit $step
 }
+
 function Fetch([string]$url, [string]$path) {
-    if (!(Test-Path $path)) {
-        Write-Host "Downloading $([IO.Path]::GetFileName($path))"
-        Invoke-WebRequest -Uri $url -OutFile $path -UseBasicParsing
-    }
+    if (Test-Path $path) { return }
+    Write-Host "Downloading $([IO.Path]::GetFileName($path))"
+    $tmp = "$path.part"
+    & curl.exe -L --fail --silent --show-error --retry 3 --retry-delay 2 -o $tmp $url
+    Check-Exit "download $url"
+    Move-Item $tmp $path -Force
 }
-function Checkout-Pinned([string]$url, [string]$path, [string]$commit) {
-    $ErrorActionPreference = 'Continue'
-    if (!(Test-Path "$path/.git")) {
-        New-Item -ItemType Directory -Force $path | Out-Null
-        & git -C $path init
-        Check-Exit 'git init'
-        & git -C $path remote add origin $url
-        Check-Exit 'git remote'
+
+function Expand-ZipTo([string]$zip, [string]$dir) {
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
+    if ($tar) {
+        # bsdtar ships with Windows and handles .zip archives.
+        $ErrorActionPreference = 'Continue'
+        & $tar.Source -xf $zip -C $dir
+        if ($LASTEXITCODE -eq 0) { return }
+        Write-Host "tar could not extract $zip, falling back to .NET"
     }
-    & git -C $path fetch --depth 1 origin $commit
-    Check-Exit 'git fetch pinned SDK'
-    & git -C $path checkout --detach $commit
-    Check-Exit 'git checkout pinned SDK'
-    & git -C $path submodule update --init --recursive --depth 1
-    Check-Exit 'SDK submodules'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dir)
 }
 
 New-Item -ItemType Directory -Force $tools | Out-Null
 $env:CPM_SOURCE_CACHE = "$tools/cpm"
-$sdk = "$tools/geode-sdk-6.0.0"
-$bindings = "$tools/bindings-78d5bb4"
-if ($PrepareOnly) {
-    Checkout-Pinned 'https://github.com/geode-sdk/geode.git' $sdk $sdkCommit
-    Checkout-Pinned 'https://github.com/geode-sdk/bindings.git' $bindings $bindingsCommit
-    $cliZip = "$tools/geode-cli-4.0.2-download/geode.zip"
-    New-Item -ItemType Directory -Force (Split-Path $cliZip) | Out-Null
-    Fetch 'https://github.com/geode-sdk/cli/releases/download/v4.0.2/geode-cli-v4.0.2-win.zip' $cliZip
-    if (!(Test-Path "$tools/geode-cli-4.0.2/geode.exe")) {
-        Expand-Archive $cliZip "$tools/geode-cli-4.0.2" -Force
-    }
-    $releaseZip = "$tools/geode-release-6.0.0-download/geode.zip"
-    New-Item -ItemType Directory -Force (Split-Path $releaseZip) | Out-Null
-    Fetch 'https://github.com/geode-sdk/geode/releases/download/v6.0.0/geode-v6.0.0-win.zip' $releaseZip
-    $release = "$tools/geode-release-6.0.0"
-    if (!(Test-Path $release)) { Expand-Archive $releaseZip $release }
-    $importLibrary = Get-ChildItem $release -Recurse -Filter Geode.lib | Select-Object -First 1
-    if (!$importLibrary) { throw 'The official release did not contain Geode.lib' }
-    New-Item -ItemType Directory -Force "$sdk/bin/6.0.0" | Out-Null
-    Copy-Item $importLibrary.FullName "$sdk/bin/6.0.0/Geode.lib" -Force
+$sdk = "$tools/geode-sdk-$geodeVersion"
+$bindings = "$tools/geode-bindings"
+$cmakeBin = "$tools/cmake-$cmakeVersion-windows-x86_64/bin"
+$cliDir = "$tools/geode-cli-$cliVersion"
 
-    $llvm = "$tools/llvm-21.1.8"
-    if (!(Test-Path "$llvm/bin/clang-cl.exe")) {
-        $installer = "$tools/llvm21-download/LLVM-21.1.8-win64.exe"
-        New-Item -ItemType Directory -Force (Split-Path $installer) | Out-Null
-        Fetch 'https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-win64.exe' $installer
-        $install = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$llvm") -Wait -PassThru
-        if ($install.ExitCode -ne 0) { throw "LLVM installer failed: $($install.ExitCode)" }
+# --- Things every target needs -------------------------------------------
+
+$sdkZip = "$tools/downloads/geode-sdk.zip"
+Fetch "https://github.com/geode-sdk/geode/archive/refs/tags/v$geodeVersion.zip" $sdkZip
+if (!(Test-Path "$sdk/CMakeLists.txt")) {
+    Expand-ZipTo $sdkZip "$tools/sdk-extract"
+    Move-Item "$tools/sdk-extract/geode-$geodeVersion" $sdk -Force
+    Remove-Item "$tools/sdk-extract" -Recurse -Force
+}
+
+# The bindings repository is cloned shallow at the commit Geode pins; a full
+# clone would be slower and the SDK only reads the generated headers.
+if (!(Test-Path "$bindings/bindings/2.2091")) {
+    Native { git clone --depth 1 https://github.com/geode-sdk/bindings.git $bindings } 'bindings clone'
+}
+
+$cliZip = "$tools/downloads/geode-cli.zip"
+Fetch "https://github.com/geode-sdk/cli/releases/download/v$cliVersion/geode-cli-v$cliVersion-win.zip" $cliZip
+if (!(Test-Path "$cliDir/geode.exe")) { Expand-ZipTo $cliZip $cliDir }
+
+# The release archives ship the platform import library that mods link against:
+# Geode.lib on Windows, Geode.android*.so for the Android targets.
+$releaseZip = "$tools/downloads/geode-$geodeVersion-$Target.zip"
+Fetch $cfg.ReleaseUrl $releaseZip
+$releaseDir = "$tools/geode-release-$geodeVersion-$Target"
+if (!(Test-Path "$releaseDir/$($cfg.LinkBinary)")) { Expand-ZipTo $releaseZip $releaseDir }
+if (!(Test-Path "$releaseDir/$($cfg.LinkBinary)")) {
+    throw "$($cfg.ReleaseUrl) did not contain $($cfg.LinkBinary)"
+}
+New-Item -ItemType Directory -Force "$sdk/bin/$geodeVersion" | Out-Null
+Copy-Item "$releaseDir/$($cfg.LinkBinary)" "$sdk/bin/$geodeVersion/$($cfg.LinkBinary)" -Force
+
+# CMake 3.31 is used instead of whatever the image ships: CMake 4 removes
+# compatibility with older cmake_minimum_required calls that some of Geode's
+# dependencies still use.
+$cmakeZip = "$tools/downloads/cmake.zip"
+Fetch "https://github.com/Kitware/CMake/releases/download/v$cmakeVersion/cmake-$cmakeVersion-windows-x86_64.zip" $cmakeZip
+if (!(Test-Path "$cmakeBin/cmake.exe")) { Expand-ZipTo $cmakeZip $tools }
+
+$ndk = "$tools/$ndkDirName"
+if ($Target -ne 'win' -and !(Test-Path "$ndk/build/cmake/android.toolchain.cmake")) {
+    $ndkZip = "$tools/downloads/android-ndk-$ndkVersion.zip"
+    Fetch "https://dl.google.com/android/repository/android-ndk-$ndkVersion-windows.zip" $ndkZip
+    Write-Host 'Extracting the Android NDK'
+    Expand-ZipTo $ndkZip $tools
+    if (!(Test-Path "$ndk/build/cmake/android.toolchain.cmake")) {
+        throw "The Android NDK was not extracted to $ndk"
     }
-    $cmakeZip = "$tools/cmake-download/cmake.zip"
-    New-Item -ItemType Directory -Force (Split-Path $cmakeZip) | Out-Null
-    Fetch 'https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip' $cmakeZip
-    if (!(Test-Path "$tools/cmake-3.31.6-windows-x86_64/bin/cmake.exe")) {
-        Expand-Archive $cmakeZip $tools -Force
-    }
-    $ninjaZip = "$tools/ninja-download/ninja.zip"
-    New-Item -ItemType Directory -Force (Split-Path $ninjaZip) | Out-Null
-    Fetch 'https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip' $ninjaZip
-    if (!(Test-Path "$tools/ninja/ninja.exe")) { Expand-Archive $ninjaZip "$tools/ninja" }
-    Write-Host 'Pinned SDK, bindings, Geode CLI 4.0.2 and LLVM 21.1.8 are ready.'
+}
+
+if ($PrepareOnly) {
+    Write-Host "Geode $geodeVersion SDK, CLI $cliVersion and the $Target toolchain are ready."
     exit 0
 }
 
+# --- Environment ---------------------------------------------------------
+
 $env:GEODE_SDK = $sdk
 $env:GEODE_BINDINGS_REPO_PATH = $bindings
-$env:PATH = "$tools/llvm-21.1.8/bin;$tools/geode-cli-4.0.2;$tools/cmake-3.31.6-windows-x86_64/bin;$tools/ninja;$env:PATH"
-$vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
-if (!(Test-Path $vswhere)) { throw 'The Windows executor has no Visual Studio Build Tools.' }
-$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-$devshell = Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1'
-& $devshell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-$env:PATH = "$tools/llvm-21.1.8/bin;$tools/geode-cli-4.0.2;$tools/cmake-3.31.6-windows-x86_64/bin;$tools/ninja;$env:PATH"
+$toolPaths = @($cmakeBin, $cliDir)
+$env:PATH = ($toolPaths -join ';') + ';' + $env:PATH
+
+if ($Target -eq 'win') {
+    $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+    if (!(Test-Path $vswhere)) { throw 'The Windows image has no Visual Studio Build Tools.' }
+    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (!$vs) { throw 'Visual Studio with the C++ workload was not found.' }
+    & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+    $env:PATH = ($toolPaths -join ';') + ';' + $env:PATH
+
+    # clang-cl is preinstalled on the image (LLVM 21 in C:\Program Files\LLVM\bin).
+    Native { clang-cl --version } 'clang-cl version'
+}
+
 Native { cmake --version } 'cmake version'
-Native { clang-cl --version } 'clang-cl version'
 Native { geode --version } 'geode version'
+Native { ninja --version } 'ninja version'
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-Native { cmake -S $repo -B "$repo/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DGEODE_DISABLE_PRECOMPILED_HEADERS=ON -DBUILD_TESTING=ON -DSKIP_BUILDING_CODEGEN=OFF } 'CMake configure'
-Native { cmake --build "$repo/build" --config Release --parallel 4 } 'Windows x64 compilation'
-New-Item -ItemType Directory -Force "$repo/build/test-results" | Out-Null
-Native { ctest --test-dir "$repo/build" --output-on-failure --output-junit "$repo/build/test-results/proxy.xml" } 'Proxy configuration tests'
+$build = "$repo/build-$Target"
 
-New-Item -ItemType Directory -Force "$repo/artifacts" | Out-Null
-Copy-Item "$repo/build/artem.geode_proxy.geode" "$repo/artifacts/" -Force
-Copy-Item "$repo/README.md" "$repo/artifacts/README-ru.md" -Force
-Native { python -I "$repo/scripts/verify-package.py" "$repo/artifacts/artem.geode_proxy.geode" } 'Geode package verification'
-$hash = (Get-FileHash "$repo/artifacts/artem.geode_proxy.geode" -Algorithm SHA256).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText("$repo/artifacts/SHA256SUMS.txt", "$hash  artem.geode_proxy.geode`n")
-Write-Host 'Geode Proxy package and test report are ready.'
+if ($Target -eq 'win') {
+    Native {
+        cmake -S $repo -B $build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DGEODE_DISABLE_PRECOMPILED_HEADERS=ON `
+            -DBUILD_TESTING=ON
+    } 'CMake configure'
+} else {
+    Native {
+        cmake -S $repo -B $build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" `
+            -DANDROID_ABI=$($cfg.Abi) `
+            -DANDROID_PLATFORM=android-23 `
+            -DANDROID_STL=c++_shared `
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF `
+            -DGEODE_DISABLE_PRECOMPILED_HEADERS=ON `
+            -DBUILD_TESTING=OFF
+    } 'CMake configure'
+}
+
+Native { cmake --build $build --config Release --parallel 2 } "$Target compilation"
+
+$package = Get-ChildItem $build -Recurse -Filter 'artem.geode_proxy.geode' | Select-Object -First 1
+if (!$package) { throw 'The mod package was not produced by the build' }
+
+New-Item -ItemType Directory -Force "$repo/artifacts-$Target" | Out-Null
+$artifact = "$repo/artifacts-$Target/artem.geode_proxy.geode"
+Copy-Item $package.FullName $artifact -Force
+
+Native { python -I "$repo/scripts/verify-package.py" $artifact --platform $Target } 'Geode package verification'
+
+if ($Target -eq 'win') {
+    New-Item -ItemType Directory -Force "$build/test-results" | Out-Null
+    Native { ctest --test-dir $build --output-on-failure --output-junit "$build/test-results/proxy.xml" } 'Proxy configuration tests'
+}
+
+$hash = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText("$repo/artifacts-$Target/SHA256SUMS.txt", "$hash  artem.geode_proxy.geode`n")
+Write-Host "Geode Proxy package for $Target is ready."

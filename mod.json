@@ -1,9 +1,10 @@
 {
     "geode": "6.0.0",
     "gd": {
-        "win": "2.2091"
+        "win": "2.2091",
+        "android": "2.2091"
     },
-    "version": "v0.2.0",
+    "version": "v0.3.0",
     "id": "artem.geode_proxy",
     "name": "Geode Internet Proxy",
     "developer": "artem",
@@ -29,12 +30,13 @@
         "proxy-address": {
             "type": "string",
             "name": "Proxy address",
-            "description": "Hostname or IP address of the HTTP/SOCKS proxy. Leave empty to disable it without changing other settings.",
+            "description": "Host, host:port or a full proxy URL such as socks5h://user:pass@host:1080. Leave empty to disable the proxy without changing other settings.",
             "default": "201.8.87.101"
         },
         "proxy-port": {
             "type": "int",
             "name": "Proxy port",
+            "description": "Used when the address above does not contain a port.",
             "default": 53,
             "min": 1,
             "max": 65535
@@ -42,6 +44,7 @@
         "proxy-type": {
             "type": "string",
             "name": "Proxy type",
+            "description": "Ignored when the address starts with a scheme such as socks5://.",
             "default": "HTTP",
             "one-of": ["HTTP", "HTTPS", "HTTPS2", "SOCKS4", "SOCKS4A", "SOCKS5", "SOCKS5H"]
         },
@@ -58,11 +61,13 @@
         "proxy-username": {
             "type": "string",
             "name": "Proxy username (optional)",
+            "description": "Stored as plain text in the mod settings file.",
             "default": ""
         },
         "proxy-password": {
             "type": "string",
             "name": "Proxy password (optional)",
+            "description": "Stored as plain text in the mod settings file.",
             "default": ""
         },
         "force-http1": {
@@ -70,6 +75,17 @@
             "name": "Force HTTP/1.1",
             "description": "Use HTTP/1.1 for intercepted requests. Useful on networks where HTTP/2 stalls.",
             "default": true
+        },
+        "globed-title": {
+            "type": "title",
+            "name": "Globed"
+        },
+        "globed-protocol": {
+            "type": "string",
+            "name": "Globed: preferred protocol",
+            "description": "Rewrites Globed's own \"Preferred Protocol\" option in its save slots (a backup is kept). Applies after a game restart. Only TCP and WebSocket can be tunnelled by a VPN/TUN proxy; Globed's UDP and QUIC traffic never goes through an HTTP proxy.",
+            "default": "Off",
+            "one-of": ["Off", "Auto", "TCP", "UDP", "QUIC", "WebSocket"]
         }
     }
 }

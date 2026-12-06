@@ -4,13 +4,26 @@ image: Visual Studio 2022
 build: off
 test: off
 
-cache:
-  - C:\route-pilot-tools -> appveyor.yml
+environment:
+  GEODE_TOOLS: C:\geode-tools
+  matrix:
+    - job_name: windows-x64
+      target: win
+    - job_name: android-arm64
+      target: android64
+    - job_name: android-arm32
+      target: android32
+
+# No build cache: AppVeyor's free plan has a 1 GB quota and the Android NDK
+# alone is much bigger than that.
+init:
+  - ps: Write-Host "Building target: $(target)"
 
 build_script:
-  - ps: ./scripts/ci-build.ps1 -PrepareOnly
-  - ps: ./scripts/ci-build.ps1
+  - ps: ./scripts/ci-build.ps1 -Target $(target)
 
 artifacts:
-  - path: artifacts/
-    name: geode-proxy
+  - path: artifacts-$(target)\
+    name: geode-proxy-$(target)
+  - path: build-win\test-results\
+    name: test-results

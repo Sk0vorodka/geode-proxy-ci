@@ -1,3 +1,15 @@
+# v0.3.0
+
+* Fixed `NO_PROXY` being overwritten: the mod now only owns `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (both cases), and removes them when the proxy is disabled instead of setting them to an empty string.
+* Fixed proxy addresses with a scheme (`http://...`, `socks5h://...`) producing a broken `http://host:port:port` URL and an ignored port. Addresses are now parsed into host, port and credentials; the scheme in the address wins over the proxy type.
+* Fixed the port not being validated for the libcurl environment variables.
+* Added SOCKS scheme parsing, IPv6 literals (`[::1]:9050`), userinfo with percent-encoding and clearer diagnostics for invalid addresses.
+* Added an Android build (`arm64-v8a`, `armeabi-v7a`) and a cross-platform environment helper (`SetEnvironmentVariable`/`_putenv_s` on Windows, `setenv`/`unsetenv` elsewhere).
+* Added the Globed integration: rewrites Globed's `core.dev.net-prefer-proto` in its save slots (with `.proxy-backup` copies) so its Preferred Protocol can be switched without opening its settings. Globed's own socket traffic is still not proxied by an HTTP proxy.
+* Added unit tests for proxy endpoint parsing, URL building, environment handling and Globed save patching. Tests run on the Windows job only.
+* Rewrote `verify-package.py` with explicit failures, per-platform binary checks (PE x64, aarch64, arm) and `mod.json` platform validation.
+* AppVeyor now builds Windows, Android arm64 and Android arm32 packages from one matrix.
+
 # v0.2.0
 
 * Propagates the selected proxy to the Geometry Dash process environment, so native libcurl consumers such as music downloads can use it without a separate launcher.

@@ -1,0 +1,8 @@
+build/
+build-*/
+artifacts/
+artifacts-*/
+.vs/
+.vscode/
+*.user
+*.geode

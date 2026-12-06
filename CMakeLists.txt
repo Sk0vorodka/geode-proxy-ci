@@ -1,12 +1,25 @@
 cmake_minimum_required(VERSION 3.25)
-project(GeodeProxy VERSION 0.1.0 LANGUAGES CXX)
+project(GeodeProxy VERSION 0.3.0 LANGUAGES CXX)
 
 include(CTest)
-if(BUILD_TESTING)
+
+# The unit tests cover pure C++ logic (address parsing, Globed save patching,
+# environment handling) and only run on the host, never inside the mod package.
+if(BUILD_TESTING AND NOT ANDROID)
     add_executable(proxy-config-tests tests/ProxyConfigTests.cpp)
     target_include_directories(proxy-config-tests PRIVATE src)
     target_compile_features(proxy-config-tests PRIVATE cxx_std_20)
     add_test(NAME proxy-config COMMAND proxy-config-tests)
+
+    add_executable(globed-config-tests tests/GlobedConfigTests.cpp)
+    target_include_directories(globed-config-tests PRIVATE src)
+    target_compile_features(globed-config-tests PRIVATE cxx_std_20)
+    add_test(NAME globed-config COMMAND globed-config-tests)
+
+    add_executable(proxy-env-tests tests/ProxyEnvTests.cpp)
+    target_include_directories(proxy-env-tests PRIVATE src)
+    target_compile_features(proxy-env-tests PRIVATE cxx_std_20)
+    add_test(NAME proxy-env COMMAND proxy-env-tests)
 endif()
 
 if(NOT DEFINED GEODE_SDK)
