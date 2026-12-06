@@ -25,7 +25,9 @@ New-Item -ItemType Directory -Force $artifactDir | Out-Null
 $geodeVersion = '6.0.0'
 $cliVersion   = '4.0.2'
 $cmakeVersion = '3.31.6'
-$ndkVersion   = 'r27c'
+# Geode 6 needs Clang 19+, so the NDK must be r28 or newer (r27 ships Clang 18).
+# r29 is what Geode's own CI uses.
+$ndkVersion   = 'r29'
 $ndkDirName   = "android-ndk-$ndkVersion"
 
 # Python is only used to verify the produced package.

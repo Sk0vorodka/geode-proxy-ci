@@ -41,12 +41,13 @@ cmake --build build
 ctest --test-dir build
 ```
 
-Для Android:
+Для Android (нужен NDK r29 — в r27 Clang 18, а Geode 6 требует Clang 19+):
 
 ```
 cmake -S . -B build-android64 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_TOOLCHAIN_FILE=%ANDROID_NDK%/build/cmake/android.toolchain.cmake ^
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-23 -DBUILD_TESTING=OFF
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-23 -DANDROID_STL=c++_shared ^
+  -DBUILD_TESTING=OFF
 cmake --build build-android64
 ```
 
