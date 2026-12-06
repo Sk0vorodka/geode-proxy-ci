@@ -67,8 +67,7 @@ function Fetch([string]$url, [string]$path) {
     if (Test-Path $path) { return }
     Write-Host "Downloading $([IO.Path]::GetFileName($path))"
     $tmp = "$path.part"
-    & curl.exe -L --fail --silent --show-error --retry 3 --retry-delay 2 -o $tmp $url
-    Check-Exit "download $url"
+    Native { curl.exe -L --fail --silent --show-error --retry 3 --retry-delay 2 -o $tmp $url } "download $url"
     Move-Item $tmp $path -Force
 }
 
@@ -87,6 +86,7 @@ function Expand-ZipTo([string]$zip, [string]$dir) {
 }
 
 New-Item -ItemType Directory -Force $tools | Out-Null
+New-Item -ItemType Directory -Force "$tools/downloads" | Out-Null
 $env:CPM_SOURCE_CACHE = "$tools/cpm"
 $sdk = "$tools/geode-sdk-$geodeVersion"
 $bindings = "$tools/geode-bindings"
@@ -158,9 +158,14 @@ $env:PATH = ($toolPaths -join ';') + ';' + $env:PATH
 if ($Target -eq 'win') {
     $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
     if (!(Test-Path $vswhere)) { throw 'The Windows image has no Visual Studio Build Tools.' }
+    # A native tool writing to stderr must not abort the script; the exit code
+    # and the output are checked explicitly instead.
+    $ErrorActionPreference = 'Continue'
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    $ErrorActionPreference = 'Stop'
     if (!$vs) { throw 'Visual Studio with the C++ workload was not found.' }
-    & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+    $devShell = Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1'
+    Native { & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation } 'Visual Studio dev shell'
     $env:PATH = ($toolPaths -join ';') + ';' + $env:PATH
 
     # clang-cl is preinstalled on the image (LLVM 21 in C:\Program Files\LLVM\bin).
