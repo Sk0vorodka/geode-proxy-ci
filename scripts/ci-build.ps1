@@ -177,29 +177,42 @@ Native { geode --version } 'geode version'
 Native { ninja --version } 'ninja version'
 
 $build = "$repo/build-$Target"
+
+# The generator and the make program are passed explicitly: on the image Ninja
+# comes from Visual Studio and is only on PATH after the dev shell is entered,
+# which the Android jobs do not use.
+$ninja = (Get-Command ninja -ErrorAction SilentlyContinue).Source
+if (!$ninja) { throw 'Ninja was not found on PATH' }
+
+$cmakeArgs = @(
+    '-S', $repo,
+    '-B', $build,
+    '-G', 'Ninja',
+    "-DCMAKE_MAKE_PROGRAM=$ninja",
+    '-DCMAKE_BUILD_TYPE=Release',
+    '-DGEODE_DISABLE_PRECOMPILED_HEADERS=ON'
+)
+
 if ($Target -eq 'win') {
-    Native {
-        cmake -S $repo -B $build -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-            -DGEODE_DISABLE_PRECOMPILED_HEADERS=ON `
-            -DBUILD_TESTING=ON
-    } 'CMake configure'
+    $cmakeArgs += @(
+        '-DCMAKE_C_COMPILER=clang-cl',
+        '-DCMAKE_CXX_COMPILER=clang-cl',
+        '-DBUILD_TESTING=ON'
+    )
 } else {
-    Native {
-        cmake -S $repo -B $build -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" `
-            -DANDROID_ABI=$($cfg.Abi) `
-            -DANDROID_PLATFORM=android-23 `
-            -DANDROID_STL=c++_shared `
-            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF `
-            -DGEODE_DISABLE_PRECOMPILED_HEADERS=ON `
-            -DBUILD_TESTING=OFF
-    } 'CMake configure'
+    $abi = $targets[$Target].Abi
+    $cmakeArgs += @(
+        "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
+        "-DANDROID_ABI=$abi",
+        '-DANDROID_PLATFORM=android-23',
+        '-DANDROID_STL=c++_shared',
+        '-DCMAKE_CXX_SCAN_FOR_MODULES=OFF',
+        '-DBUILD_TESTING=OFF'
+    )
 }
 
-Native { cmake --build $build --config Release --parallel 2 } "$Target compilation"
+Native { & cmake @cmakeArgs } 'CMake configure'
+Native { & cmake --build $build --config Release --parallel 2 } "$Target compilation"
 
 $package = Get-ChildItem $build -Recurse -Filter 'artem.geode_proxy.geode' | Select-Object -First 1
 if (!$package) { throw 'The mod package was not produced by the build' }
