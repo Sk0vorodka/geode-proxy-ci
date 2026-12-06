@@ -8,20 +8,20 @@ environment:
   GEODE_TOOLS: C:\geode-tools
   matrix:
     - job_name: windows-x64
-      target: win
+      GEODE_TARGET: win
     - job_name: android-arm64
-      target: android64
+      GEODE_TARGET: android64
     - job_name: android-arm32
-      target: android32
+      GEODE_TARGET: android32
 
 # No build cache: AppVeyor's free plan has a 1 GB quota and the Android NDK
 # alone is much bigger than that.
 init:
-  - ps: 'Write-Host "Building target: $(target)"'
+  - ps: 'Write-Host "Building $env:GEODE_TARGET"'
 
 build_script:
-  - ps: ./scripts/ci-build.ps1 -Target $(target)
+  - ps: ./scripts/ci-build.ps1
 
 artifacts:
-  - path: artifacts-$(target)\
-    name: geode-proxy-$(target)
+  - path: artifacts\
+    name: geode-proxy

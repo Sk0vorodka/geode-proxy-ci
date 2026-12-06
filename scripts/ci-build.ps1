@@ -1,20 +1,37 @@
 param(
-    [ValidateSet('win', 'android64', 'android32')]
-    [string]$Target = 'win',
+    [string]$Target = '',
     [switch]$PrepareOnly
 )
 $ErrorActionPreference = 'Stop'
+
+# AppVeyor picks the target through the GEODE_TARGET matrix variable; on a
+# workstation the target can be passed with -Target.
+if (!$Target) { $Target = $env:GEODE_TARGET }
+if ($Target -notin @('win', 'android64', 'android32')) {
+    throw "Unknown target '$Target': expected win, android64 or android32"
+}
 
 # Everything downloaded here goes to one folder. AppVeyor's free plan has a 1 GB
 # cache quota, so these downloads are NOT cached: the Android NDK alone is far
 # larger than that.
 $tools = if ($env:GEODE_TOOLS) { $env:GEODE_TOOLS } else { 'C:/geode-tools' }
 
+# Artifacts are picked up from this directory, which is created right away so
+# AppVeyor always finds it, even when the build fails early.
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$artifactDir = "$repo/artifacts"
+New-Item -ItemType Directory -Force $artifactDir | Out-Null
+
 $geodeVersion = '6.0.0'
 $cliVersion   = '4.0.2'
 $cmakeVersion = '3.31.6'
 $ndkVersion   = 'r27c'
 $ndkDirName   = "android-ndk-$ndkVersion"
+
+# Python is only used to verify the produced package.
+$python = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (!$python) { $python = (Get-Command py -ErrorAction SilentlyContinue).Source }
+if (!$python) { throw 'Python was not found, but the package verification needs it' }
 
 $targets = @{
     'win' = @{
@@ -154,9 +171,7 @@ Native { cmake --version } 'cmake version'
 Native { geode --version } 'geode version'
 Native { ninja --version } 'ninja version'
 
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $build = "$repo/build-$Target"
-
 if ($Target -eq 'win') {
     Native {
         cmake -S $repo -B $build -G Ninja `
@@ -184,17 +199,16 @@ Native { cmake --build $build --config Release --parallel 2 } "$Target compilati
 $package = Get-ChildItem $build -Recurse -Filter 'artem.geode_proxy.geode' | Select-Object -First 1
 if (!$package) { throw 'The mod package was not produced by the build' }
 
-New-Item -ItemType Directory -Force "$repo/artifacts-$Target" | Out-Null
-$artifact = "$repo/artifacts-$Target/artem.geode_proxy.geode"
+$artifact = "$artifactDir/artem.geode_proxy.geode"
 Copy-Item $package.FullName $artifact -Force
 
-Native { python -I "$repo/scripts/verify-package.py" $artifact --platform $Target } 'Geode package verification'
+Native { & $python -I "$repo/scripts/verify-package.py" $artifact --platform $Target } 'Geode package verification'
 
 if ($Target -eq 'win') {
-    New-Item -ItemType Directory -Force "$repo/artifacts-$Target/test-results" | Out-Null
-    Native { ctest --test-dir $build --output-on-failure --output-junit "$repo/artifacts-$Target/test-results/proxy.xml" } 'Proxy configuration tests'
+    New-Item -ItemType Directory -Force "$artifactDir/test-results" | Out-Null
+    Native { ctest --test-dir $build --output-on-failure --output-junit "$artifactDir/test-results/proxy.xml" } 'Proxy configuration tests'
 }
 
 $hash = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText("$repo/artifacts-$Target/SHA256SUMS.txt", "$hash  artem.geode_proxy.geode`n")
+[IO.File]::WriteAllText("$artifactDir/SHA256SUMS.txt", "$hash  artem.geode_proxy.geode`n")
 Write-Host "Geode Proxy package for $Target is ready."
