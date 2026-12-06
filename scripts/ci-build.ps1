@@ -191,8 +191,8 @@ Copy-Item $package.FullName $artifact -Force
 Native { python -I "$repo/scripts/verify-package.py" $artifact --platform $Target } 'Geode package verification'
 
 if ($Target -eq 'win') {
-    New-Item -ItemType Directory -Force "$build/test-results" | Out-Null
-    Native { ctest --test-dir $build --output-on-failure --output-junit "$build/test-results/proxy.xml" } 'Proxy configuration tests'
+    New-Item -ItemType Directory -Force "$repo/artifacts-$Target/test-results" | Out-Null
+    Native { ctest --test-dir $build --output-on-failure --output-junit "$repo/artifacts-$Target/test-results/proxy.xml" } 'Proxy configuration tests'
 }
 
 $hash = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -17,7 +17,7 @@ environment:
 # No build cache: AppVeyor's free plan has a 1 GB quota and the Android NDK
 # alone is much bigger than that.
 init:
-  - ps: Write-Host "Building target: $(target)"
+  - ps: 'Write-Host "Building target: $(target)"'
 
 build_script:
   - ps: ./scripts/ci-build.ps1 -Target $(target)
@@ -25,5 +25,3 @@ build_script:
 artifacts:
   - path: artifacts-$(target)\
     name: geode-proxy-$(target)
-  - path: build-win\test-results\
-    name: test-results
