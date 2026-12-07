@@ -1,3 +1,7 @@
+# v0.3.1
+
+* Load with Geode's early mods so process-local proxy configuration is ready before other mods start their requests, without persistent Windows environment variables.
+
 # v0.3.0
 
 * Fixed `NO_PROXY` being overwritten: the mod now only owns `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (both cases), and removes them when the proxy is disabled instead of setting them to an empty string.
