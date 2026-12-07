@@ -4,7 +4,7 @@
         "win": "2.2091",
         "android": "2.2091"
     },
-    "version": "v0.3.1",
+    "version": "v0.3.2",
     "early-load": true,
     "id": "artem.geode_proxy",
     "name": "Geode Internet Proxy",
@@ -76,10 +76,6 @@
             "name": "Force HTTP/1.1",
             "description": "Use HTTP/1.1 for intercepted requests. Useful on networks where HTTP/2 stalls.",
             "default": true
-        },
-        "globed-title": {
-            "type": "title",
-            "name": "Globed"
         },
         "globed-protocol": {
             "type": "string",

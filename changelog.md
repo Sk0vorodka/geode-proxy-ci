@@ -1,3 +1,8 @@
+# v0.3.2
+
+* Removed the non-persisted Globed title setting that caused a loader error, and added the missing mod logo.
+* Globed save backups must succeed before patching; save replacement now uses a complete temporary file and atomic rename instead of truncating the original.
+
 # v0.3.1
 
 * Load with Geode's early mods so process-local proxy configuration is ready before other mods start their requests, without persistent Windows environment variables.

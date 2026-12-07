@@ -166,15 +166,40 @@ PatchResult patchGlobedFile(std::filesystem::path const& path, int value) {
     std::error_code ec;
     auto backup = path;
     backup += ".proxy-backup";
-    if (!std::filesystem::exists(backup, ec)) {
-        std::filesystem::copy_file(path, backup, std::filesystem::copy_options::overwrite_existing,
-                                   ec);
+    const bool backupExists = std::filesystem::exists(backup, ec);
+    if (ec) return PatchResult::Failed;
+    if (!backupExists) {
+        std::filesystem::copy_file(path, backup, std::filesystem::copy_options::none, ec);
+        if (ec) {
+            log::warn("Could not back up Globed save {}: {}", path.string(), ec.message());
+            return PatchResult::Failed;
+        }
     }
 
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) return PatchResult::Failed;
-    output.write(patched->data(), static_cast<std::streamsize>(patched->size()));
-    if (!output) return PatchResult::Failed;
+    auto temporary = path;
+    temporary += ".proxy-tmp";
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) return PatchResult::Failed;
+        output.write(patched->data(), static_cast<std::streamsize>(patched->size()));
+        output.close();
+        if (!output) {
+            std::filesystem::remove(temporary, ec);
+            return PatchResult::Failed;
+        }
+    }
+
+#ifdef _WIN32
+    const bool replaced = MoveFileExW(temporary.c_str(), path.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    std::filesystem::rename(temporary, path, ec);
+    const bool replaced = !ec;
+#endif
+    if (!replaced) {
+        std::filesystem::remove(temporary, ec);
+        return PatchResult::Failed;
+    }
     return PatchResult::Changed;
 }
 
