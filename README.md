@@ -23,7 +23,7 @@
 
 Globed не ходит через `WebRequest`: у него свой транспорт (TCP, UDP, QUIC, WebSocket) на голых сокетах. Поэтому **HTTP-proxy из этого мода на Globed не распространяется** — ни на UDP, ни на TCP, ни на WebSocket.
 
-Что мод умеет: переключать в Globed его собственную настройку **Preferred Protocol** (`core.dev.net-prefer-proto`), чтобы не лазить в его меню. Мод правит JSON-слоты Globed (`save-slots-v2`) и рядом кладёт бэкап `*.proxy-backup`. Изменение подхватывается после перезапуска игры.
+Что мод умеет: переключать в Globed его собственную настройку **Preferred Protocol** (`setting.core.dev.net-prefer-proto`), чтобы не лазить в его меню. Мод правит JSON-слоты Globed (`save-slots-v2`) и рядом кладёт бэкап `*.proxy-backup`. Изменение подхватывается после перезапуска игры.
 
 Зачем переключать: UDP и QUIC через обычный proxy не пройдут вообще, TCP и WebSocket — пройдут только через проксирование уровня системы (VPN/TUN). Сам этот мод Globed не проксирует.
 

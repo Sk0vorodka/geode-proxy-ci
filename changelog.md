@@ -1,3 +1,7 @@
+# v0.3.3
+
+* Use Globed's actual `setting.core.dev.net-prefer-proto` save-slot key, confirmed from a slot written by Globed itself, instead of inserting a separate ineffective key.
+
 # v0.3.2
 
 * Removed the non-persisted Globed title setting that caused a loader error, and added the missing mod logo.

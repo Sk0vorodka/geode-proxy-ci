@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(GeodeProxy VERSION 0.3.2 LANGUAGES CXX)
+project(GeodeProxy VERSION 0.3.3 LANGUAGES CXX)
 
 include(CTest)
 

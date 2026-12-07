@@ -9,12 +9,12 @@
 /// Integration with the Globed mod (dankmeme.globed2).
 ///
 /// Globed stores its "Preferred Protocol" option as the integer setting
-/// `core.dev.net-prefer-proto` inside its save slots. This header only knows how
+/// `setting.core.dev.net-prefer-proto` inside its save slots. This header only knows how
 /// to read and rewrite that single value inside the JSON text, so it can be
 /// unit tested without Geode and without Globed being installed.
 namespace globed {
 
-inline constexpr std::string_view kProtocolKey = "\"core.dev.net-prefer-proto\"";
+inline constexpr std::string_view kProtocolKey = "\"setting.core.dev.net-prefer-proto\"";
 
 enum class Protocol : int {
     Auto = 0,
