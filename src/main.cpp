@@ -331,7 +331,7 @@ void refreshTunnel() {
     const bool wanted =
         resolved.enabled && resolved.valid && mod->getSettingValue<bool>("tunnel-tcp");
 
-    tunnelwin::Proxy proxy;
+    TunnelProxy proxy;
     std::string problem;
     if (wanted) {
         const auto kind = tunnel::kindFor(resolved.kind);
@@ -341,7 +341,7 @@ void refreshTunnel() {
             proxy.kind = *kind;
             proxy.username = resolved.username;
             proxy.password = resolved.password;
-            tunnelwin::resolveProxyAddress(proxy, resolved.host, resolved.port, problem);
+            tunnelsock::resolveProxyAddress(proxy, resolved.host, resolved.port, problem);
         }
     }
 
