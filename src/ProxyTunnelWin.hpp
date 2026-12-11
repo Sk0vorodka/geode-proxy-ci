@@ -23,6 +23,8 @@
 /// the blocking mode: every read and write is preceded by a timed `select`.
 namespace tunnelwin {
 
+using tunnel::Deadline;
+
 struct Proxy {
     tunnel::Kind kind = tunnel::Kind::HttpConnect;
     sockaddr_storage address{};
@@ -172,45 +174,32 @@ inline bool shouldTunnel(SOCKET socket, const sockaddr* name, int namelen, Proxy
     return true;
 }
 
-class Deadline {
-public:
-    explicit Deadline(int milliseconds)
-      : m_end(std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds)) {}
+/// Waits until the socket can be read or written, or a pending connection
+/// attempt on it has finished either way. False when nothing happened before
+/// the deadline.
+inline bool waitSocket(SOCKET socket, bool write, Deadline& deadline) {
+    for (;;) {
+        if (deadline.expired()) return false;
+        const int remaining = deadline.remainingMs();
+        timeval timeout{};
+        timeout.tv_sec = static_cast<long>(remaining / 1000);
+        timeout.tv_usec = static_cast<long>((remaining % 1000) * 1000);
 
-    bool expired() const { return std::chrono::steady_clock::now() >= m_end; }
-
-    /// Waits until the socket can be read or written, or a pending connection
-    /// attempt on it has finished either way. False when nothing happened
-    /// before the deadline.
-    bool wait(SOCKET socket, bool write) {
-        for (;;) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= m_end) return false;
-            const auto remaining =
-                std::chrono::duration_cast<std::chrono::milliseconds>(m_end - now).count();
-            timeval timeout{};
-            timeout.tv_sec = static_cast<long>(remaining / 1000);
-            timeout.tv_usec = static_cast<long>((remaining % 1000) * 1000);
-
-            fd_set ready;
-            fd_set failed;
-            FD_ZERO(&ready);
-            FD_ZERO(&failed);
-            FD_SET(socket, &ready);
-            FD_SET(socket, &failed);
-            const int count =
-                select(0, write ? nullptr : &ready, write ? &ready : nullptr, &failed, &timeout);
-            if (count == SOCKET_ERROR) {
-                if (WSAGetLastError() == WSAEINTR) continue;
-                return false;
-            }
-            return count > 0;
+        fd_set ready;
+        fd_set failed;
+        FD_ZERO(&ready);
+        FD_ZERO(&failed);
+        FD_SET(socket, &ready);
+        FD_SET(socket, &failed);
+        const int count =
+            select(0, write ? nullptr : &ready, write ? &ready : nullptr, &failed, &timeout);
+        if (count == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return false;
         }
+        return count > 0;
     }
-
-private:
-    std::chrono::steady_clock::time_point m_end;
-};
+}
 
 inline int socketError(SOCKET socket) {
     int error = 0;
@@ -226,7 +215,7 @@ inline int socketError(SOCKET socket) {
 inline bool sendAll(SOCKET socket, const std::uint8_t* data, std::size_t size, Deadline& deadline) {
     std::size_t sent = 0;
     while (sent < size) {
-        if (!deadline.wait(socket, true)) return false;
+        if (!waitSocket(socket, true, deadline)) return false;
         const int result = send(socket, reinterpret_cast<const char*>(data + sent),
                                 static_cast<int>(size - sent), 0);
         if (result == 0) return false;
@@ -253,7 +242,7 @@ inline bool sendAll(SOCKET socket, std::string_view data, Deadline& deadline) {
 inline std::size_t receiveSome(SOCKET socket, std::uint8_t* buffer, std::size_t size,
                                Deadline& deadline) {
     for (;;) {
-        if (!deadline.wait(socket, false)) return 0;
+        if (!waitSocket(socket, false, deadline)) return 0;
         const int result = recv(socket, reinterpret_cast<char*>(buffer), static_cast<int>(size), 0);
         if (result > 0) return static_cast<std::size_t>(result);
 
@@ -388,7 +377,7 @@ inline bool connectThroughProxy(SOCKET socket, tunnel::Target const& target, Pro
             return false;
         }
         for (;;) {
-            if (!connectDeadline.wait(socket, true)) {
+            if (!waitSocket(socket, true, connectDeadline)) {
                 error = "timed out connecting to the proxy";
                 return false;
             }

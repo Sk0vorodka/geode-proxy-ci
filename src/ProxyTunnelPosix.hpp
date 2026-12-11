@@ -1,0 +1,410 @@
+#pragma once
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "ProxyTunnel.hpp"
+
+/// POSIX side of the proxy tunnel (Android). Same exchange as the Windows one,
+/// with the differences of the socket API: errno instead of WSAGetLastError,
+/// EINPROGRESS for an unfinished non-blocking connect, and a socket number
+/// that doubles as the select() file descriptor.
+namespace tunnelposix {
+
+using tunnel::Deadline;
+
+using Socket = int;
+
+struct Proxy {
+    tunnel::Kind kind = tunnel::Kind::HttpConnect;
+    sockaddr_storage address{};
+    socklen_t addressLength = 0;
+    std::string username;
+    std::string password;
+};
+
+inline bool sameTarget(tunnel::Target const& a, tunnel::Target const& b) {
+    const std::size_t length = a.family == tunnel::Family::IPv4 ? 4 : 16;
+    return a.family == b.family && a.port == b.port &&
+           std::memcmp(a.bytes.data(), b.bytes.data(), length) == 0;
+}
+
+/// The destination of a `connect` call, when it is an internet address.
+inline std::optional<tunnel::Target> targetFrom(const sockaddr* name, socklen_t namelen) {
+    if (!name || namelen < sizeof(name->sa_family)) return std::nullopt;
+
+    tunnel::Target target;
+    if (name->sa_family == AF_INET && namelen >= sizeof(sockaddr_in)) {
+        const auto* address = reinterpret_cast<const sockaddr_in*>(name);
+        std::memcpy(target.bytes.data(), &address->sin_addr, 4);
+        target.port = ntohs(address->sin_port);
+        return target;
+    }
+    if (name->sa_family == AF_INET6 && namelen >= sizeof(sockaddr_in6)) {
+        const auto* address = reinterpret_cast<const sockaddr_in6*>(name);
+        std::memcpy(target.bytes.data(), &address->sin6_addr, 16);
+        target.port = ntohs(address->sin6_port);
+
+        // An IPv4 address reached over a dual-stack socket is reported as
+        // plain IPv4: proxies do not all accept the mapped form.
+        if (tunnel::isIpv4Mapped(target.bytes.data())) {
+            std::memmove(target.bytes.data(), target.bytes.data() + 12, 4);
+            std::memset(target.bytes.data() + 4, 0, 12);
+            return target;
+        }
+        target.family = tunnel::Family::IPv6;
+        return target;
+    }
+    return std::nullopt;
+}
+
+/// The inverse of `targetFrom`.
+inline sockaddr_storage toSockaddr(tunnel::Target const& target, socklen_t& length) {
+    sockaddr_storage storage{};
+    if (target.family == tunnel::Family::IPv4) {
+        auto* address = reinterpret_cast<sockaddr_in*>(&storage);
+        address->sin_family = AF_INET;
+        address->sin_port = htons(target.port);
+        std::memcpy(&address->sin_addr, target.bytes.data(), 4);
+        length = sizeof(sockaddr_in);
+    } else {
+        auto* address = reinterpret_cast<sockaddr_in6*>(&storage);
+        address->sin6_family = AF_INET6;
+        address->sin6_port = htons(target.port);
+        std::memcpy(&address->sin6_addr, target.bytes.data(), 16);
+        length = sizeof(sockaddr_in6);
+    }
+    return storage;
+}
+
+/// Fills in the proxy's address from an IP literal or a host name. Resolving a
+/// name blocks, so this belongs where the settings are read, not in the
+/// `connect` detour.
+inline bool resolveProxyAddress(Proxy& proxy, std::string const& host, std::uint16_t port,
+                                std::string& error) {
+    std::memset(&proxy.address, 0, sizeof(proxy.address));
+    proxy.addressLength = 0;
+
+    if (const auto literal = tunnel::parseIpv4(host)) {
+        auto* address = reinterpret_cast<sockaddr_in*>(&proxy.address);
+        address->sin_family = AF_INET;
+        address->sin_port = htons(port);
+        std::memcpy(&address->sin_addr, literal->data(), literal->size());
+        proxy.addressLength = sizeof(sockaddr_in);
+        return true;
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* list = nullptr;
+    const int result = getaddrinfo(host.c_str(), nullptr, &hints, &list);
+    if (result != 0) {
+        error = "cannot resolve the proxy address (" + std::string(gai_strerror(result)) + ")";
+        return false;
+    }
+
+    // IPv4 is preferred: it is what most proxies listen on.
+    for (int attempt = 0; attempt < 2 && proxy.addressLength == 0; ++attempt) {
+        for (const addrinfo* entry = list; entry; entry = entry->ai_next) {
+            if (entry->ai_family != (attempt == 0 ? AF_INET : AF_INET6)) continue;
+            if (!entry->ai_addr || entry->ai_addrlen > sizeof(proxy.address)) continue;
+            std::memcpy(&proxy.address, entry->ai_addr, entry->ai_addrlen);
+            proxy.addressLength = entry->ai_addrlen;
+            break;
+        }
+    }
+    freeaddrinfo(list);
+
+    if (proxy.addressLength == 0) {
+        error = "the proxy address has no IP addresses";
+        return false;
+    }
+    if (proxy.address.ss_family == AF_INET) {
+        reinterpret_cast<sockaddr_in*>(&proxy.address)->sin_port = htons(port);
+    } else {
+        reinterpret_cast<sockaddr_in6*>(&proxy.address)->sin6_port = htons(port);
+    }
+    return true;
+}
+
+/// Whether a `connect` call with these arguments should go through the proxy.
+inline bool shouldTunnel(Socket socket, const sockaddr* name, socklen_t namelen,
+                         Proxy const& proxy, char const*& reason) {
+    const auto target = targetFrom(name, namelen);
+    if (!target) {
+        reason = "not an internet socket";
+        return false;
+    }
+
+    int type = 0;
+    socklen_t typeLength = sizeof(type);
+    if (getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &typeLength) < 0 || type != SOCK_STREAM) {
+        reason = "not a stream socket";
+        return false;
+    }
+
+    if (proxy.addressLength != 0) {
+        const auto own = targetFrom(reinterpret_cast<const sockaddr*>(&proxy.address),
+                                    proxy.addressLength);
+        if (own && sameTarget(*target, *own)) {
+            reason = "the proxy itself";
+            return false;
+        }
+    }
+
+    // Loopback and private addresses are unreachable for a remote proxy.
+    if (!tunnel::isPublic(*target)) {
+        reason = "a private address";
+        return false;
+    }
+    return true;
+}
+
+/// Waits until the socket can be read or written, or a pending connection
+/// attempt on it has finished either way. False when nothing happened before
+/// the deadline.
+inline bool waitSocket(Socket socket, bool write, Deadline& deadline) {
+    for (;;) {
+        if (deadline.expired()) return false;
+        const int remaining = deadline.remainingMs();
+        timeval timeout{};
+        timeout.tv_sec = remaining / 1000;
+        timeout.tv_usec = (remaining % 1000) * 1000;
+
+        fd_set ready;
+        fd_set failed;
+        FD_ZERO(&ready);
+        FD_ZERO(&failed);
+        FD_SET(socket, &ready);
+        FD_SET(socket, &failed);
+        const int count = select(socket + 1, write ? nullptr : &ready, write ? &ready : nullptr,
+                                 &failed, &timeout);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        return count > 0;
+    }
+}
+
+inline int socketError(Socket socket) {
+    int error = 0;
+    socklen_t length = sizeof(error);
+    if (getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) < 0) return errno;
+    return error;
+}
+
+/// `send` without raising SIGPIPE where the platform allows it.
+inline constexpr int kSendFlags =
+#ifdef MSG_NOSIGNAL
+    MSG_NOSIGNAL;
+#else
+    0;
+#endif
+
+inline bool wouldBlock(int error) {
+    return error == EAGAIN || error == EWOULDBLOCK;
+}
+
+/// Sends everything, waiting for the socket to take more when it is full.
+inline bool sendAll(Socket socket, const std::uint8_t* data, std::size_t size,
+                    Deadline& deadline) {
+    std::size_t sent = 0;
+    while (sent < size) {
+        if (!waitSocket(socket, true, deadline)) return false;
+        const ssize_t result = send(socket, data + sent, size - sent, kSendFlags);
+        if (result == 0) return false;
+        if (result > 0) {
+            sent += static_cast<std::size_t>(result);
+        } else if (!wouldBlock(errno)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool sendAll(Socket socket, const std::vector<std::uint8_t>& data, Deadline& deadline) {
+    return sendAll(socket, data.data(), data.size(), deadline);
+}
+
+inline bool sendAll(Socket socket, std::string_view data, Deadline& deadline) {
+    return sendAll(socket, reinterpret_cast<const std::uint8_t*>(data.data()), data.size(),
+                   deadline);
+}
+
+/// Reads what is available and returns the amount, or 0 when the peer closed
+/// the connection or nothing arrived before the deadline.
+inline std::size_t receiveSome(Socket socket, std::uint8_t* buffer, std::size_t size,
+                               Deadline& deadline) {
+    for (;;) {
+        if (!waitSocket(socket, false, deadline)) return 0;
+        const ssize_t result = recv(socket, buffer, size, 0);
+        if (result > 0) return static_cast<std::size_t>(result);
+        if (result < 0 && (wouldBlock(errno) || errno == EINTR)) continue;
+        return 0; // Closed by the peer or failed.
+    }
+}
+
+inline bool receiveExact(Socket socket, std::uint8_t* buffer, std::size_t size,
+                         Deadline& deadline) {
+    std::size_t total = 0;
+    while (total < size) {
+        const std::size_t got = receiveSome(socket, buffer + total, size - total, deadline);
+        if (got == 0) return false;
+        total += got;
+    }
+    return true;
+}
+
+inline bool exchangeHttpConnect(Socket socket, tunnel::Target const& target, Proxy const& proxy,
+                                Deadline& deadline, std::string& error) {
+    if (!sendAll(socket, tunnel::buildHttpConnect(target, proxy.username, proxy.password),
+                 deadline)) {
+        error = "the proxy stopped accepting the CONNECT request";
+        return false;
+    }
+
+    // One byte at a time: anything after the header belongs to the tunnel.
+    tunnel::HttpConnectParser parser;
+    while (!deadline.expired()) {
+        std::uint8_t byte = 0;
+        if (!receiveExact(socket, &byte, 1, deadline)) {
+            error = "the proxy closed the connection instead of replying to CONNECT";
+            return false;
+        }
+        switch (parser.feed(byte)) {
+            case tunnel::HttpHeader::Tunneled:
+                return true;
+            case tunnel::HttpHeader::Refused:
+                error = parser.tooLong() ? "the proxy's reply to CONNECT never ended"
+                                         : "the proxy refused CONNECT: " +
+                                               std::string(parser.statusLine());
+                return false;
+            case tunnel::HttpHeader::Incomplete:
+                break;
+        }
+    }
+    error = "the proxy did not finish replying to CONNECT in time";
+    return false;
+}
+
+inline bool exchangeSocks5(Socket socket, tunnel::Target const& target, Proxy const& proxy,
+                           Deadline& deadline, std::string& error) {
+    const bool withAuth = !proxy.username.empty();
+    if (!sendAll(socket, tunnel::socks5Greeting(withAuth), deadline)) {
+        error = "the proxy stopped accepting the SOCKS5 greeting";
+        return false;
+    }
+
+    std::uint8_t greeting[2] = {};
+    if (!receiveExact(socket, greeting, sizeof(greeting), deadline)) {
+        error = "the proxy closed the connection instead of replying to the SOCKS5 greeting";
+        return false;
+    }
+    if (greeting[0] != 0x05) {
+        error = "the proxy is not speaking SOCKS5";
+        return false;
+    }
+    if (!tunnel::socks5MethodAllowed(greeting[1], withAuth)) {
+        error = "the proxy asked for a SOCKS5 authentication method that was not offered (" +
+                std::to_string(greeting[1]) + ")";
+        return false;
+    }
+    if (greeting[1] == 0x02) {
+        if (!sendAll(socket, tunnel::socks5Auth(proxy.username, proxy.password), deadline) ||
+            !receiveExact(socket, greeting, sizeof(greeting), deadline) || greeting[0] != 0x01) {
+            error = "the SOCKS5 username/password exchange failed";
+            return false;
+        }
+        if (greeting[1] != 0x00) {
+            error = "the proxy rejected the SOCKS5 username or password";
+            return false;
+        }
+    }
+
+    if (!sendAll(socket, tunnel::socks5Connect(target), deadline)) {
+        error = "the proxy stopped accepting the SOCKS5 connect request";
+        return false;
+    }
+    std::uint8_t header[4] = {};
+    if (!receiveExact(socket, header, sizeof(header), deadline)) {
+        error = "the proxy closed the connection instead of replying to the SOCKS5 request";
+        return false;
+    }
+    if (header[0] != 0x05) {
+        error = "malformed SOCKS5 reply from the proxy";
+        return false;
+    }
+    if (!tunnel::socks5ReplySucceeded(header[1])) {
+        error = "the proxy could not connect to the target (SOCKS5 reply " +
+                std::to_string(header[1]) + ")";
+        return false;
+    }
+    const auto tail = tunnel::socks5ReplyTailSize(header[3]);
+    if (!tail) {
+        error = "unexpected address type in the SOCKS5 reply";
+        return false;
+    }
+    std::vector<std::uint8_t> bound(*tail);
+    if (!receiveExact(socket, bound.data(), bound.size(), deadline)) {
+        error = "the proxy closed the connection before finishing its SOCKS5 reply";
+        return false;
+    }
+    return true;
+}
+
+constexpr int kConnectTimeoutMs = 7000;
+constexpr int kExchangeTimeoutMs = 7000;
+
+/// Connects `socket` to the proxy and makes it relay to `target`. Returns false
+/// with a reason when the proxy could not be reached or refused; the socket is
+/// then unusable and should be closed by the caller.
+inline bool connectThroughProxy(Socket socket, tunnel::Target const& target, Proxy const& proxy,
+                                std::string& error) {
+    Deadline connectDeadline(kConnectTimeoutMs);
+    if (::connect(socket, reinterpret_cast<const sockaddr*>(&proxy.address),
+                  proxy.addressLength) < 0) {
+        // A non-blocking socket reports an unfinished connection this way.
+        const int code = errno;
+        if (code != EINPROGRESS && code != EALREADY && !wouldBlock(code)) {
+            error = "cannot connect to the proxy (errno " + std::to_string(code) + ")";
+            return false;
+        }
+        for (;;) {
+            if (!waitSocket(socket, true, connectDeadline)) {
+                error = "timed out connecting to the proxy";
+                return false;
+            }
+            const int pending = socketError(socket);
+            if (pending == EINPROGRESS || pending == EALREADY || wouldBlock(pending)) continue;
+            if (pending != 0) {
+                error = "cannot connect to the proxy (errno " + std::to_string(pending) + ")";
+                return false;
+            }
+            break;
+        }
+    }
+
+    Deadline exchangeDeadline(kExchangeTimeoutMs);
+    if (proxy.kind == tunnel::Kind::Socks5) {
+        return exchangeSocks5(socket, target, proxy, exchangeDeadline, error);
+    }
+    return exchangeHttpConnect(socket, target, proxy, exchangeDeadline, error);
+}
+
+} // namespace tunnelposix

@@ -1,6 +1,9 @@
 #ifdef _WIN32
 // winsock2.h has to come before anything that pulls in the older winsock.h.
 #include "ProxyTunnelWin.hpp"
+#elif defined(__ANDROID__)
+#include "ProxyTunnelPosix.hpp"
+#include <dlfcn.h>
 #endif
 
 #include "GlobedConfig.hpp"
@@ -32,24 +35,69 @@ namespace {
 
 constexpr std::string_view kGlobedId = "dankmeme.globed2";
 
+#if defined(_WIN32) || defined(__ANDROID__)
 #ifdef _WIN32
-/// What the `connect` detour in Globed uses, rebuilt whenever the settings
-/// are read.
+namespace tunnelsock = tunnelwin;
+using TunnelSocket = SOCKET;
+using TunnelLength = int;
+#define TUNNEL_CALL WINAPI
+#else
+namespace tunnelsock = tunnelposix;
+using TunnelSocket = tunnelposix::Socket;
+using TunnelLength = socklen_t;
+#define TUNNEL_CALL
+#endif
+
+using TunnelProxy = tunnelsock::Proxy;
+
+/// What the `connect` detour uses, rebuilt whenever the settings are read.
 struct TunnelState {
     bool active = false;
-    tunnelwin::Proxy proxy;
+    TunnelProxy proxy;
     /// The proxy failed recently: connections go direct until this moment,
-    /// so a broken proxy does not take Globed down with it.
+    /// so a broken proxy does not take the game down with it.
     std::chrono::steady_clock::time_point retryAfter{};
 };
 
 std::mutex g_tunnelMutex;
 TunnelState g_tunnelState;
 bool g_tunnelInstalled = false;
+/// Set while the detour itself opens the proxy connection.
+thread_local bool g_insideConnect = false;
 
-/// Stands in for ws2_32 `connect` in Globed's import table.
-int WINAPI tunneledConnect(SOCKET socket, const sockaddr* name, int namelen) {
-    tunnelwin::Proxy proxy;
+#ifdef _WIN32
+constexpr int kShutdownBoth = SD_BOTH;
+constexpr int kConnectFailed = SOCKET_ERROR;
+inline void setConnectFailedError() { WSASetLastError(WSAECONNREFUSED); }
+
+/// ws2_32's `connect`, reached through this mod's own import of it.
+int callDirect(TunnelSocket socket, const sockaddr* name, TunnelLength namelen) {
+    return ::connect(socket, name, namelen);
+}
+#else
+constexpr int kShutdownBoth = SHUT_RDWR;
+constexpr int kConnectFailed = -1;
+inline void setConnectFailedError() { errno = ECONNREFUSED; }
+
+/// libc's `connect`, saved before this mod hooked it.
+int (*g_directConnect)(int, const sockaddr*, socklen_t) = nullptr;
+
+int callDirect(TunnelSocket socket, const sockaddr* name, TunnelLength namelen) {
+    if (g_directConnect) return g_directConnect(socket, name, namelen);
+    return ::connect(socket, name, namelen);
+}
+#endif
+
+/// Stands in for `connect`. On Windows it replaces Globed's import of it, on
+/// Android it is hooked over libc's own function.
+int TUNNEL_CALL tunneledConnect(TunnelSocket socket, const sockaddr* name, TunnelLength namelen) {
+    if (g_insideConnect) return callDirect(socket, name, namelen);
+    struct Guard {
+        Guard() { g_insideConnect = true; }
+        ~Guard() { g_insideConnect = false; }
+    } guard;
+
+    TunnelProxy proxy;
     bool wanted = false;
     {
         std::lock_guard<std::mutex> lock(g_tunnelMutex);
@@ -60,15 +108,15 @@ int WINAPI tunneledConnect(SOCKET socket, const sockaddr* name, int namelen) {
     std::optional<tunnel::Target> target;
     const char* reason = "tunnelling is off";
     if (wanted) {
-        target = tunnelwin::targetFrom(name, namelen);
+        target = tunnelsock::targetFrom(name, namelen);
         if (!target) {
             reason = "not an internet socket";
-        } else if (tunnelwin::shouldTunnel(socket, name, namelen, proxy, reason)) {
+        } else if (tunnelsock::shouldTunnel(socket, name, namelen, proxy, reason)) {
             std::string error;
             bool connected = false;
             const auto started = std::chrono::steady_clock::now();
             try {
-                connected = tunnelwin::connectThroughProxy(socket, *target, proxy, error);
+                connected = tunnelsock::connectThroughProxy(socket, *target, proxy, error);
             } catch (std::exception const& e) {
                 error = e.what();
             } catch (...) {
@@ -93,25 +141,26 @@ int WINAPI tunneledConnect(SOCKET socket, const sockaddr* name, int namelen) {
             }
             // The socket leads to the proxy or nowhere, so it cannot become a
             // direct connection: report a failure and let the caller retry.
-            ::shutdown(socket, SD_BOTH);
-            WSASetLastError(WSAECONNREFUSED);
-            return SOCKET_ERROR;
+            ::shutdown(socket, kShutdownBoth);
+            setConnectFailedError();
+            return kConnectFailed;
         }
     }
 
-    log::debug("Connecting directly ({})", reason);
-    return ::connect(socket, name, namelen);
+    if (wanted) log::debug("Connecting directly ({})", reason);
+    return callDirect(socket, name, namelen);
 }
 
+#ifdef _WIN32
 /// Points Globed's `connect` import at `tunneledConnect`. That single pointer
 /// in Globed's import table is all that changes: no code is patched, and the
 /// game's own and other mods' sockets are not affected.
-void installTunnel() {
-    if (g_tunnelInstalled) return;
+bool installTunnelHook() {
+    if (g_tunnelInstalled) return true;
     // Only a loaded binary has an import table; until then the loaded event
     // calls this again.
     auto globed = Loader::get()->getLoadedMod(kGlobedId);
-    if (!globed) return;
+    if (!globed) return false;
 
     const auto path = globed->getBinaryPath().native();
     const HMODULE module = GetModuleHandleW(path.c_str());
@@ -125,12 +174,36 @@ void installTunnel() {
             : tunnelwin::ImportPatch::NotFound;
     if (result == tunnelwin::ImportPatch::NotFound) {
         log::warn("Globed does not import connect the usual way, its TCP connections stay direct");
-        return;
+        return false;
     }
     g_tunnelInstalled = true;
     log::info("Globed's TCP connections to public addresses go through the proxy");
+    return true;
+}
+#else
+/// Hooks libc's `connect`, which every TCP connection in the process goes
+/// through. The detour still leaves private addresses and the proxy alone.
+bool installTunnelHook() {
+    if (g_tunnelInstalled) return true;
+    g_directConnect =
+        reinterpret_cast<int (*)(int, const sockaddr*, socklen_t)>(dlsym(RTLD_NEXT, "connect"));
+    if (!g_directConnect) {
+        log::warn("libc's connect was not found, TCP connections stay direct");
+        return false;
+    }
+    auto result = Mod::get()->hook(reinterpret_cast<void*>(g_directConnect), &tunneledConnect,
+                                   "proxy TCP tunnel");
+    if (result.isErr()) {
+        log::warn("Could not hook connect: {}", result.unwrapErr());
+        return false;
+    }
+    g_tunnelInstalled = true;
+    log::info("TCP connections to public addresses go through the proxy");
+    return true;
 }
 #endif
+#undef TUNNEL_CALL
+#endif // _WIN32 || __ANDROID__
 
 web::ProxyType toGeode(ProxyKind kind) {
     switch (kind) {
@@ -248,7 +321,7 @@ void configureRequest(web::WebRequest& request) {
     request.proxyOpts(std::move(options));
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
 /// Reads the settings into the `connect` detour. Runs when the mod loads, when
 /// Globed loads and whenever the menu is shown, since the settings may have
 /// changed in between.
@@ -278,7 +351,7 @@ void refreshTunnel() {
         g_tunnelState.proxy = std::move(proxy);
     }
     if (wanted && !problem.empty()) log::warn("TCP tunnelling is off: {}", problem);
-    if (wanted && problem.empty()) installTunnel();
+    if (wanted && problem.empty()) installTunnelHook();
 }
 #endif
 
@@ -427,7 +500,7 @@ class $modify(ProxyMenuLayer, MenuLayer) {
     bool init() {
         if (!MenuLayer::init()) return false;
         flushNotifications();
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         // The settings can only change while the menu is not shown.
         refreshTunnel();
 #endif
@@ -439,8 +512,10 @@ $on_mod(Loaded) {
     publishEnvironment(resolveProxy(Mod::get()));
     applyGlobedProtocol();
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     refreshTunnel();
+#endif
+#ifdef _WIN32
     // Globed may load after this mod, in which case its import table is not
     // there to redirect yet. Its loaded event is the earliest moment it is.
     auto globed = Loader::get()->getInstalledMod(kGlobedId);

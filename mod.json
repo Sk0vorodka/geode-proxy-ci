@@ -4,7 +4,7 @@
         "win": "2.2091",
         "android": "2.2091"
     },
-    "version": "v0.4.0",
+    "version": "v0.5.0",
     "early-load": true,
     "id": "artem.geode_proxy",
     "name": "Geode Internet Proxy",
@@ -79,8 +79,8 @@
         },
         "tunnel-tcp": {
             "type": "bool",
-            "name": "Tunnel Globed's TCP through the proxy",
-            "description": "Windows only. Sends Globed's direct TCP connections (central and game servers) through the HTTP or SOCKS5 proxy above instead of the direct route. Needs an HTTP or SOCKS5 proxy type and Globed's Preferred Protocol set to TCP. If the proxy stops working, connections go direct again for a minute.",
+            "name": "Tunnel TCP through the proxy",
+            "description": "Windows and Android. Sends TCP connections to public addresses through the HTTP or SOCKS5 proxy above instead of the direct route: on Windows Globed's connections, on Android every TCP connection of the game. Needs an HTTP or SOCKS5 proxy type. For Globed choose TCP as its Preferred Protocol. If the proxy stops working, connections go direct again for a minute.",
             "default": false
         },
         "globed-protocol": {

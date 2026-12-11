@@ -3,6 +3,7 @@
 #include "ProxyConfig.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -133,6 +134,25 @@ inline std::string hostPort(Target const& target) {
     out += std::to_string(target.port);
     return out;
 }
+
+/// A time limit for one connection attempt. Waiting on a socket is left to
+/// the platform headers, which own the actual socket types.
+class Deadline {
+public:
+    explicit Deadline(int milliseconds)
+      : m_end(std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds)) {}
+
+    bool expired() const { return std::chrono::steady_clock::now() >= m_end; }
+
+    int remainingMs() const {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            m_end - std::chrono::steady_clock::now());
+        return left.count() > 0 ? static_cast<int>(left.count()) : 0;
+    }
+
+private:
+    std::chrono::steady_clock::time_point m_end;
+};
 
 enum class Kind {
     HttpConnect,
