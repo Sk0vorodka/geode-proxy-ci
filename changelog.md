@@ -1,3 +1,8 @@
+# v0.4.0
+
+* Added the opt-in setting "Tunnel Globed's TCP through the proxy" (Windows only): Globed's direct TCP connections to public addresses are relayed through the configured HTTP (CONNECT) or SOCKS5 proxy, with username/password authentication when credentials are set. Only the `connect` entry in Globed's own import table is redirected; no code is patched and no other socket in the game is touched. Private addresses and the proxy itself stay direct, and when the proxy fails, connections go direct again for a minute. Requires Globed's Preferred Protocol set to TCP.
+* Added unit tests for the tunnel protocol, the address selection and the import table patch.
+
 # v0.3.3
 
 * Use Globed's actual `setting.core.dev.net-prefer-proto` save-slot key, confirmed from a slot written by Globed itself, instead of inserting a separate ineffective key.

@@ -1,16 +1,24 @@
+#ifdef _WIN32
+// winsock2.h has to come before anything that pulls in the older winsock.h.
+#include "ProxyTunnelWin.hpp"
+#endif
+
 #include "GlobedConfig.hpp"
 #include "ProxyConfig.hpp"
 #include "ProxyEnv.hpp"
 
 #include <Geode/Geode.hpp>
+#include <Geode/loader/ModEvent.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <Geode/utils/web.hpp>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -23,6 +31,106 @@ using namespace geode::prelude;
 namespace {
 
 constexpr std::string_view kGlobedId = "dankmeme.globed2";
+
+#ifdef _WIN32
+/// What the `connect` detour in Globed uses, rebuilt whenever the settings
+/// are read.
+struct TunnelState {
+    bool active = false;
+    tunnelwin::Proxy proxy;
+    /// The proxy failed recently: connections go direct until this moment,
+    /// so a broken proxy does not take Globed down with it.
+    std::chrono::steady_clock::time_point retryAfter{};
+};
+
+std::mutex g_tunnelMutex;
+TunnelState g_tunnelState;
+bool g_tunnelInstalled = false;
+
+/// Stands in for ws2_32 `connect` in Globed's import table.
+int WINAPI tunneledConnect(SOCKET socket, const sockaddr* name, int namelen) {
+    tunnelwin::Proxy proxy;
+    bool wanted = false;
+    {
+        std::lock_guard<std::mutex> lock(g_tunnelMutex);
+        wanted = g_tunnelState.active && std::chrono::steady_clock::now() >= g_tunnelState.retryAfter;
+        if (wanted) proxy = g_tunnelState.proxy;
+    }
+
+    std::optional<tunnel::Target> target;
+    const char* reason = "tunnelling is off";
+    if (wanted) {
+        target = tunnelwin::targetFrom(name, namelen);
+        if (!target) {
+            reason = "not an internet socket";
+        } else if (tunnelwin::shouldTunnel(socket, name, namelen, proxy, reason)) {
+            std::string error;
+            bool connected = false;
+            const auto started = std::chrono::steady_clock::now();
+            try {
+                connected = tunnelwin::connectThroughProxy(socket, *target, proxy, error);
+            } catch (std::exception const& e) {
+                error = e.what();
+            } catch (...) {
+                error = "unknown error";
+            }
+            const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - started)
+                                          .count();
+
+            if (connected) {
+                log::info("Tunnel to {} through the proxy established in {} ms",
+                          tunnel::hostPort(*target), milliseconds);
+                return 0;
+            }
+
+            log::warn("Tunnel to {} failed in {} ms: {}; connecting directly for a while",
+                      tunnel::hostPort(*target), milliseconds, error);
+            {
+                std::lock_guard<std::mutex> lock(g_tunnelMutex);
+                g_tunnelState.retryAfter =
+                    std::chrono::steady_clock::now() + std::chrono::minutes(1);
+            }
+            // The socket leads to the proxy or nowhere, so it cannot become a
+            // direct connection: report a failure and let the caller retry.
+            ::shutdown(socket, SD_BOTH);
+            WSASetLastError(WSAECONNREFUSED);
+            return SOCKET_ERROR;
+        }
+    }
+
+    log::debug("Connecting directly ({})", reason);
+    return ::connect(socket, name, namelen);
+}
+
+/// Points Globed's `connect` import at `tunneledConnect`. That single pointer
+/// in Globed's import table is all that changes: no code is patched, and the
+/// game's own and other mods' sockets are not affected.
+void installTunnel() {
+    if (g_tunnelInstalled) return;
+    // Only a loaded binary has an import table; until then the loaded event
+    // calls this again.
+    auto globed = Loader::get()->getLoadedMod(kGlobedId);
+    if (!globed) return;
+
+    const auto path = globed->getBinaryPath().native();
+    const HMODULE module = GetModuleHandleW(path.c_str());
+    const HMODULE winsock = GetModuleHandleW(L"ws2_32.dll");
+    FARPROC current = winsock ? GetProcAddress(winsock, "connect") : nullptr;
+    const auto result =
+        module && current
+            ? tunnelwin::replaceImport(module, "ws2_32.dll", "connect", 4,
+                                       reinterpret_cast<void*>(current),
+                                       reinterpret_cast<void*>(&tunneledConnect))
+            : tunnelwin::ImportPatch::NotFound;
+    if (result == tunnelwin::ImportPatch::NotFound) {
+        log::warn("Globed does not import connect the usual way, its TCP connections stay direct");
+        return;
+    }
+    g_tunnelInstalled = true;
+    log::info("Globed's TCP connections to public addresses go through the proxy");
+}
+#endif
 
 web::ProxyType toGeode(ProxyKind kind) {
     switch (kind) {
@@ -139,6 +247,40 @@ void configureRequest(web::WebRequest& request) {
     options.password = resolved.password;
     request.proxyOpts(std::move(options));
 }
+
+#ifdef _WIN32
+/// Reads the settings into the `connect` detour. Runs when the mod loads, when
+/// Globed loads and whenever the menu is shown, since the settings may have
+/// changed in between.
+void refreshTunnel() {
+    auto mod = Mod::get();
+    const auto resolved = resolveProxy(mod);
+    const bool wanted =
+        resolved.enabled && resolved.valid && mod->getSettingValue<bool>("tunnel-tcp");
+
+    tunnelwin::Proxy proxy;
+    std::string problem;
+    if (wanted) {
+        const auto kind = tunnel::kindFor(resolved.kind);
+        if (!kind) {
+            problem = "it needs an HTTP or SOCKS5 proxy";
+        } else {
+            proxy.kind = *kind;
+            proxy.username = resolved.username;
+            proxy.password = resolved.password;
+            tunnelwin::resolveProxyAddress(proxy, resolved.host, resolved.port, problem);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_tunnelMutex);
+        g_tunnelState.active = wanted && problem.empty();
+        g_tunnelState.proxy = std::move(proxy);
+    }
+    if (wanted && !problem.empty()) log::warn("TCP tunnelling is off: {}", problem);
+    if (wanted && problem.empty()) installTunnel();
+}
+#endif
 
 std::vector<std::filesystem::path> globedSaveDirs(Mod* globed) {
     const std::filesystem::path base{globed->getSaveDir().string()};
@@ -285,6 +427,10 @@ class $modify(ProxyMenuLayer, MenuLayer) {
     bool init() {
         if (!MenuLayer::init()) return false;
         flushNotifications();
+#ifdef _WIN32
+        // The settings can only change while the menu is not shown.
+        refreshTunnel();
+#endif
         return true;
     }
 };
@@ -292,6 +438,18 @@ class $modify(ProxyMenuLayer, MenuLayer) {
 $on_mod(Loaded) {
     publishEnvironment(resolveProxy(Mod::get()));
     applyGlobedProtocol();
+
+#ifdef _WIN32
+    refreshTunnel();
+    // Globed may load after this mod, in which case its import table is not
+    // there to redirect yet. Its loaded event is the earliest moment it is.
+    auto globed = Loader::get()->getInstalledMod(kGlobedId);
+    if (globed && !globed->isLoaded()) {
+        geode::ModStateEvent(geode::ModEventType::Loaded, globed)
+            .listen(+[](geode::ModEventType, Mod*) { refreshTunnel(); })
+            .leak();
+    }
+#endif
 
     // Geode's supported interception point for requests made by the loader and
     // other mods. Settings are read per request, so changes apply immediately.

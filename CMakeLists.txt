@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
-project(GeodeProxy VERSION 0.3.3 LANGUAGES CXX)
+project(GeodeProxy VERSION 0.4.0 LANGUAGES CXX)
 
 include(CTest)
 
 # The unit tests cover pure C++ logic (address parsing, Globed save patching,
-# environment handling) and only run on the host, never inside the mod package.
+# environment handling, proxy tunnelling) and only run on the host, never
+# inside the mod package.
 if(BUILD_TESTING AND NOT ANDROID)
     add_executable(proxy-config-tests tests/ProxyConfigTests.cpp)
     target_include_directories(proxy-config-tests PRIVATE src)
@@ -20,6 +21,14 @@ if(BUILD_TESTING AND NOT ANDROID)
     target_include_directories(proxy-env-tests PRIVATE src)
     target_compile_features(proxy-env-tests PRIVATE cxx_std_20)
     add_test(NAME proxy-env COMMAND proxy-env-tests)
+
+    if(WIN32)
+        add_executable(proxy-tunnel-tests tests/ProxyTunnelTests.cpp)
+        target_include_directories(proxy-tunnel-tests PRIVATE src)
+        target_compile_features(proxy-tunnel-tests PRIVATE cxx_std_20)
+        target_link_libraries(proxy-tunnel-tests PRIVATE ws2_32)
+        add_test(NAME proxy-tunnel COMMAND proxy-tunnel-tests)
+    endif()
 endif()
 
 if(NOT DEFINED GEODE_SDK)
@@ -36,5 +45,13 @@ target_compile_features(GeodeProxy PRIVATE cxx_std_23)
 target_include_directories(GeodeProxy PRIVATE src)
 if(MSVC)
     target_compile_options(GeodeProxy PRIVATE /W4 /permissive- /utf-8)
+endif()
+if(WIN32)
+    # The proxy tunnel speaks winsock directly. WIN32_LEAN_AND_MEAN keeps
+    # <Windows.h> from pulling in the old winsock.h, which cannot coexist with
+    # winsock2.h; this matters with the precompiled header, where Geode's
+    # headers are compiled before anything written in main.cpp.
+    target_compile_definitions(GeodeProxy PRIVATE WIN32_LEAN_AND_MEAN)
+    target_link_libraries(GeodeProxy PRIVATE ws2_32)
 endif()
 setup_geode_mod(GeodeProxy DONT_INSTALL)

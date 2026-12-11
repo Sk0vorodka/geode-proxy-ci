@@ -4,12 +4,12 @@
         "win": "2.2091",
         "android": "2.2091"
     },
-    "version": "v0.3.3",
+    "version": "v0.4.0",
     "early-load": true,
     "id": "artem.geode_proxy",
     "name": "Geode Internet Proxy",
     "developer": "artem",
-    "description": "Applies a configurable proxy and HTTP version to Geode WebRequest traffic, including mod downloads and logos.",
+    "description": "Applies a configurable proxy and HTTP version to Geode WebRequest traffic, including mod downloads and logos. Can also send Globed's own TCP connections through the proxy.",
     "links": {
         "homepage": "https://github.com/Sk0vorodka/geode-proxy-ci",
         "source": "https://github.com/Sk0vorodka/geode-proxy-ci"
@@ -77,10 +77,16 @@
             "description": "Use HTTP/1.1 for intercepted requests. Useful on networks where HTTP/2 stalls.",
             "default": true
         },
+        "tunnel-tcp": {
+            "type": "bool",
+            "name": "Tunnel Globed's TCP through the proxy",
+            "description": "Windows only. Sends Globed's direct TCP connections (central and game servers) through the HTTP or SOCKS5 proxy above instead of the direct route. Needs an HTTP or SOCKS5 proxy type and Globed's Preferred Protocol set to TCP. If the proxy stops working, connections go direct again for a minute.",
+            "default": false
+        },
         "globed-protocol": {
             "type": "string",
             "name": "Globed: preferred protocol",
-            "description": "Rewrites Globed's own \"Preferred Protocol\" option in its save slots (a backup is kept). Applies after a game restart. Only TCP and WebSocket can be tunnelled by a VPN/TUN proxy; Globed's UDP and QUIC traffic never goes through an HTTP proxy.",
+            "description": "Rewrites Globed's own \"Preferred Protocol\" option in its save slots (a backup is kept). Applies after a game restart. For the TCP tunnel below choose TCP; Globed's UDP and QUIC traffic never goes through an HTTP proxy.",
             "default": "Off",
             "one-of": ["Off", "Auto", "TCP", "UDP", "QUIC", "WebSocket"]
         }
