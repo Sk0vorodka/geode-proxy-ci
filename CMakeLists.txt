@@ -52,6 +52,7 @@ if(WIN32)
     # winsock2.h; this matters with the precompiled header, where Geode's
     # headers are compiled before anything written in main.cpp.
     target_compile_definitions(GeodeProxy PRIVATE WIN32_LEAN_AND_MEAN)
-    target_link_libraries(GeodeProxy PRIVATE ws2_32)
+    # Geode links the mod with the plain signature, so this one must be plain too.
+    target_link_libraries(GeodeProxy ws2_32)
 endif()
 setup_geode_mod(GeodeProxy DONT_INSTALL)
