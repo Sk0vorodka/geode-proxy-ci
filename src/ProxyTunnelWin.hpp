@@ -139,6 +139,46 @@ inline bool resolveProxyAddress(Proxy& proxy, std::string const& host, std::uint
     return true;
 }
 
+/// Address family the socket was created with. `getsockname` cannot be used:
+/// it fails on a socket that was neither bound nor connected.
+inline int socketFamily(SOCKET socket) {
+    WSAPROTOCOL_INFOW info{};
+    int length = sizeof(info);
+    if (getsockopt(socket, SOL_SOCKET, SO_PROTOCOL_INFOW, reinterpret_cast<char*>(&info),
+                   &length) == SOCKET_ERROR) {
+        return AF_UNSPEC;
+    }
+    return info.iAddressFamily;
+}
+
+/// The proxy's address as seen from `socket`: an IPv4 proxy is expressed in
+/// IPv4-mapped form on a dual-stack IPv6 socket. False when the socket cannot
+/// reach the proxy at all.
+inline bool proxyAddressFor(SOCKET socket, Proxy const& proxy, sockaddr_storage& address,
+                            int& length) {
+    const int family = socketFamily(socket);
+    if (family == AF_UNSPEC) return false;
+
+    if (family == proxy.address.ss_family) {
+        address = proxy.address;
+        length = proxy.addressLength;
+        return true;
+    }
+    if (family == AF_INET6 && proxy.address.ss_family == AF_INET) {
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&proxy.address);
+        auto* mapped = reinterpret_cast<sockaddr_in6*>(&address);
+        std::memset(&address, 0, sizeof(address));
+        mapped->sin6_family = AF_INET6;
+        mapped->sin6_port = v4->sin_port;
+        mapped->sin6_addr.s6_addr[10] = 0xff;
+        mapped->sin6_addr.s6_addr[11] = 0xff;
+        std::memcpy(&mapped->sin6_addr.s6_addr[12], &v4->sin_addr, 4);
+        length = sizeof(sockaddr_in6);
+        return true;
+    }
+    return false;
+}
+
 /// Whether a `connect` call with these arguments should go through the proxy.
 inline bool shouldTunnel(SOCKET socket, const sockaddr* name, int namelen, Proxy const& proxy,
                          char const*& reason) {
@@ -169,6 +209,13 @@ inline bool shouldTunnel(SOCKET socket, const sockaddr* name, int namelen, Proxy
     // Loopback and private addresses are unreachable for a remote proxy.
     if (!tunnel::isPublic(*target)) {
         reason = "a private address";
+        return false;
+    }
+
+    sockaddr_storage address{};
+    int length = 0;
+    if (!proxyAddressFor(socket, proxy, address, length)) {
+        reason = "the proxy has another address family";
         return false;
     }
     return true;
@@ -367,8 +414,15 @@ constexpr int kExchangeTimeoutMs = 7000;
 /// then unusable and should be closed by the caller.
 inline bool connectThroughProxy(SOCKET socket, tunnel::Target const& target, Proxy const& proxy,
                                 std::string& error) {
+    sockaddr_storage proxyAddress{};
+    int proxyLength = 0;
+    if (!proxyAddressFor(socket, proxy, proxyAddress, proxyLength)) {
+        error = "the proxy has another address family than this socket";
+        return false;
+    }
+
     Deadline connectDeadline(kConnectTimeoutMs);
-    if (::connect(socket, reinterpret_cast<const sockaddr*>(&proxy.address), proxy.addressLength) ==
+    if (::connect(socket, reinterpret_cast<const sockaddr*>(&proxyAddress), proxyLength) ==
         SOCKET_ERROR) {
         // A non-blocking socket reports an unfinished connection this way.
         const int code = WSAGetLastError();

@@ -312,6 +312,41 @@ int main() {
     closesocket(stream);
     closesocket(datagram);
 
+    // An IPv4 proxy is reached in mapped form from a dual-stack IPv6 socket.
+    {
+        const SOCKET stream4 = openSocket(SOCK_STREAM);
+        const SOCKET stream6 = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_storage reachable{};
+        int reachableLength = 0;
+        CHECK(tunnelwin::proxyAddressFor(stream6, proxy, reachable, reachableLength));
+        CHECK(reachableLength == sizeof(sockaddr_in6));
+        CHECK(reachable.ss_family == AF_INET6);
+        const auto* mapped = reinterpret_cast<const sockaddr_in6*>(&reachable);
+        CHECK(mapped->sin6_port == htons(53));
+        CHECK(mapped->sin6_addr.s6_addr[10] == 0xff && mapped->sin6_addr.s6_addr[11] == 0xff);
+        CHECK(std::memcmp(&mapped->sin6_addr.s6_addr[12], "\xc9\x08\x57\x65", 4) == 0);
+
+        // A public IPv6 destination on that socket is tunnelled.
+        sockaddr_in6 public6{};
+        public6.sin6_family = AF_INET6;
+        public6.sin6_port = htons(5401);
+        public6.sin6_addr.s6_addr[0] = 0x2a;
+        public6.sin6_addr.s6_addr[1] = 0x01;
+        CHECK(tunnelwin::shouldTunnel(stream6, reinterpret_cast<const sockaddr*>(&public6),
+                                      sizeof(public6), proxy, reason));
+
+        // An IPv6 proxy is out of reach for an IPv4 socket.
+        tunnelwin::Proxy proxy6;
+        CHECK(tunnelwin::resolveProxyAddress(proxy6, "::1", 1080, error));
+        CHECK(!tunnelwin::proxyAddressFor(stream4, proxy6, reachable, reachableLength));
+        address = addressOf("138.201.21.106", 5401);
+        CHECK(!tunnelwin::shouldTunnel(stream4, reinterpret_cast<const sockaddr*>(&address),
+                                       sizeof(address), proxy6, reason));
+        CHECK(std::string_view(reason) == "the proxy has another address family");
+        closesocket(stream4);
+        closesocket(stream6);
+    }
+
     // The import table of a loaded module can be redirected and restored.
     void* self = GetModuleHandleW(nullptr);
     auto* real = reinterpret_cast<void*>(
