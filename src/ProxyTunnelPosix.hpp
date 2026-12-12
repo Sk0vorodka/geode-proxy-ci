@@ -453,8 +453,9 @@ inline void* findLoadedModule(std::string const& name) {
     return state.base;
 }
 
-/// Value of a dynamic section entry of a loaded module, already relocated by
-/// the linker, or 0.
+/// Raw value of a dynamic section entry of a loaded module. The pointer
+/// entries still hold their link-time addresses; the caller adds the module
+/// base, as the dynamic linker does for its own fields.
 inline std::uintptr_t dynamicEntry(void* module, std::intptr_t tag) {
     const auto* base = static_cast<const std::uint8_t*>(module);
     const auto* header = reinterpret_cast<const ElfW(Ehdr)*>(base);
@@ -473,11 +474,17 @@ inline std::uintptr_t dynamicEntry(void* module, std::intptr_t tag) {
 /// `replacement` and returns the previous target, or null when the module does
 /// not import it. Only a global offset table entry changes.
 inline void* patchImport(void* module, const char* symbol, void* replacement) {
+    // No symbol table is anywhere near this big; a larger index is garbage.
+    constexpr std::size_t kMaxSymbols = 100000;
+
     if (!module) return nullptr;
     const auto base = reinterpret_cast<std::uintptr_t>(module);
-    const auto* symbols = reinterpret_cast<const ElfW(Sym)*>(dynamicEntry(module, DT_SYMTAB));
-    const auto* strings = reinterpret_cast<const char*>(dynamicEntry(module, DT_STRTAB));
-    if (!symbols || !strings) return nullptr;
+    const auto symbols = reinterpret_cast<const ElfW(Sym)*>(
+        base + dynamicEntry(module, DT_SYMTAB));
+    const auto strings = reinterpret_cast<const char*>(
+        base + dynamicEntry(module, DT_STRTAB));
+    const auto stringsSize = dynamicEntry(module, DT_STRSZ);
+    if (!symbols || !strings || !stringsSize) return nullptr;
 
 #if defined(__LP64__)
     using Relocation = ElfW(Rela);
@@ -492,16 +499,24 @@ inline void* patchImport(void* module, const char* symbol, void* replacement) {
     constexpr std::intptr_t tables[][2] = {{DT_JMPREL, DT_PLTRELSZ},
                                           {kRelocations, kRelocationSize}};
     for (const auto& table : tables) {
-        const auto entries = dynamicEntry(module, table[0]);
+        // The PLT relocations are Rela or Rel depending on the architecture.
+        if (table[0] == DT_JMPREL &&
+            dynamicEntry(module, DT_PLTREL) != static_cast<std::uintptr_t>(kRelocations)) {
+            continue;
+        }
+        const auto entries = base + dynamicEntry(module, table[0]);
         const auto size = dynamicEntry(module, table[1]);
-        if (!entries || !size) continue;
+        if (entries == base || !size) continue;
 
         for (std::uintptr_t offset = 0; offset + sizeof(Relocation) <= size;
              offset += sizeof(Relocation)) {
             const auto* relocation = reinterpret_cast<const Relocation*>(entries + offset);
             const unsigned type = relocationType(relocation->r_info);
             if (type != kJumpSlot && type != kGlobalData && type != kAbsolute) continue;
-            const ElfW(Sym)& imported = symbols[relocationSymbol(relocation->r_info)];
+            const std::size_t index = relocationSymbol(relocation->r_info);
+            if (index > kMaxSymbols) continue;
+            const ElfW(Sym)& imported = symbols[index];
+            if (imported.st_name >= stringsSize) continue;
             if (std::strcmp(strings + imported.st_name, symbol) != 0) continue;
 
             auto** slot = reinterpret_cast<void**>(base + relocation->r_offset);
