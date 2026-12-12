@@ -82,6 +82,15 @@ static void checkUrls() {
 
     CHECK(encodeUserinfo("a:b") == "a%3Ab");
     CHECK(encodeUserinfo("plain.user-name_1~") == "plain.user-name_1~");
+
+    // The environment URL carries the credentials, because the game's own
+    // libcurl has no separate place for them.
+    CHECK(buildEnvironmentUrl(*ep, "http", 53, "bob", "p@ss word") ==
+          "http://bob:p%40ss%20word@example.com:53");
+    CHECK(buildEnvironmentUrl(*ep, "http", 53, "", "") == "http://example.com:53");
+    // Credentials already in the address win, the same as in the settings.
+    CHECK(buildEnvironmentUrl(*auth, "socks5h", 1080, "other", "secret") ==
+          "socks5h://bob:p%40ss%20word@example.com:1080");
 }
 
 static void checkPorts() {

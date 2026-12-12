@@ -224,6 +224,21 @@ inline std::string buildProxyUrl(ProxyEndpoint const& endpoint, std::string_view
     return url;
 }
 
+/// The URL exported to the environment: the game's own libcurl reads it and
+/// has no separate place for credentials, unlike Geode's proxy options.
+/// Credentials written into the address win over the separate ones, as they
+/// do for the settings themselves.
+inline std::string buildEnvironmentUrl(ProxyEndpoint const& endpoint, std::string_view scheme,
+                                      std::uint16_t port, std::string_view username,
+                                      std::string_view password) {
+    ProxyEndpoint withCredentials = endpoint;
+    if (withCredentials.username.empty()) {
+        withCredentials.username = std::string(username);
+        withCredentials.password = std::string(password);
+    }
+    return buildProxyUrl(withCredentials, scheme, port);
+}
+
 /// Clamps a user supplied port from the settings to a usable value.
 inline std::uint16_t clampPort(int value) {
     if (value < 1) return 0;

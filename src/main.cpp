@@ -264,7 +264,8 @@ ResolvedProxy resolveProxy(Mod* mod) {
         resolved.password = mod->getSettingValue<std::string>("proxy-password");
     }
 
-    resolved.url = buildProxyUrl(*endpoint, resolved.scheme, resolved.port);
+    resolved.url = buildEnvironmentUrl(*endpoint, resolved.scheme, resolved.port,
+                                       resolved.username, resolved.password);
     return resolved;
 }
 

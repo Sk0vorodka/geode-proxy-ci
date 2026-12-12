@@ -1,5 +1,6 @@
 # v0.5.0
 
+* The proxy URL exported to the environment now carries the configured username and password, so libcurl inside the game itself (for example level downloads) authenticates when the proxy asks for it, not only Geode's own web requests. Credentials written into the proxy address still win.
 * The TCP tunnel now also works on Android: there the `connect` entry in Globed's global offset table is redirected, the ELF counterpart of the Windows import table patch. Only that one pointer changes, no code is patched, and nothing else in the process is affected. Private addresses and the proxy itself stay direct, and a failing proxy falls back to direct connections for a minute.
 * Shared the time limit of one connection attempt between the Windows and POSIX tunnel code.
 
