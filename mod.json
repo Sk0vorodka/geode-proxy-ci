@@ -4,7 +4,7 @@
         "win": "2.2091",
         "android": "2.2091"
     },
-    "version": "v0.5.0",
+    "version": "v0.5.1",
     "early-load": true,
     "id": "artem.geode_proxy",
     "name": "Geode Internet Proxy",
@@ -32,7 +32,7 @@
             "type": "string",
             "name": "Proxy address",
             "description": "Host, host:port or a full proxy URL such as socks5h://user:pass@host:1080. Leave empty to disable the proxy without changing other settings.",
-            "default": "201.8.87.101"
+            "default": ""
         },
         "proxy-port": {
             "type": "int",
@@ -47,7 +47,15 @@
             "name": "Proxy type",
             "description": "Ignored when the address starts with a scheme such as socks5://.",
             "default": "HTTP",
-            "one-of": ["HTTP", "HTTPS", "HTTPS2", "SOCKS4", "SOCKS4A", "SOCKS5", "SOCKS5H"]
+            "one-of": [
+                "HTTP",
+                "HTTPS",
+                "HTTPS2",
+                "SOCKS4",
+                "SOCKS4A",
+                "SOCKS5",
+                "SOCKS5H"
+            ]
         },
         "tunneling": {
             "type": "bool",
@@ -79,8 +87,8 @@
         },
         "tunnel-tcp": {
             "type": "bool",
-            "name": "Tunnel TCP through the proxy",
-            "description": "Windows and Android. Sends Globed's TCP connections to public addresses through the HTTP or SOCKS5 proxy above instead of the direct route. Needs an HTTP or SOCKS5 proxy type and Globed's Preferred Protocol set to TCP. If the proxy stops working, connections go direct again for a minute.",
+            "name": "Tunnel Globed's TCP through the proxy",
+            "description": "Independent of Enable proxy above. Sends Globed's TCP connections to public addresses through the HTTP or SOCKS5 proxy instead of the direct route, and never falls back to a direct connection while it is on. Needs an HTTP or SOCKS5 proxy type and Globed's Preferred Protocol set to TCP.",
             "default": false
         },
         "globed-protocol": {
@@ -88,7 +96,14 @@
             "name": "Globed: preferred protocol",
             "description": "Rewrites Globed's own \"Preferred Protocol\" option in its save slots (a backup is kept). Applies after a game restart. For the TCP tunnel below choose TCP; Globed's UDP and QUIC traffic never goes through an HTTP proxy.",
             "default": "Off",
-            "one-of": ["Off", "Auto", "TCP", "UDP", "QUIC", "WebSocket"]
+            "one-of": [
+                "Off",
+                "Auto",
+                "TCP",
+                "UDP",
+                "QUIC",
+                "WebSocket"
+            ]
         }
     }
 }

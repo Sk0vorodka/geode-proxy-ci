@@ -1,3 +1,9 @@
+# v0.5.1
+
+* The TCP tunnel no longer falls back to direct connections when the proxy fails: while it is on, a connection either goes through the proxy or fails, and the reason is logged.
+* "Tunnel Globed's TCP through the proxy" now has its own switch, independent of "Enable proxy": the tunnel keeps working while the web proxy is off, and the other way round.
+* The proxy address is empty by default, so a fresh installation has no proxy configured.
+
 # v0.5.0
 
 * The proxy URL exported to the environment now carries the configured username and password, so libcurl inside the game itself (for example level downloads) authenticates when the proxy asks for it, not only Geode's own web requests. Credentials written into the proxy address still win.

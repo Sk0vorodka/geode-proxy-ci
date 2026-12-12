@@ -53,9 +53,6 @@ using TunnelProxy = tunnelsock::Proxy;
 struct TunnelState {
     bool active = false;
     TunnelProxy proxy;
-    /// The proxy failed recently: connections go direct until this moment,
-    /// so a broken proxy does not take the game down with it.
-    std::chrono::steady_clock::time_point retryAfter{};
 };
 
 std::mutex g_tunnelMutex;
@@ -79,7 +76,7 @@ int TUNNEL_CALL tunneledConnect(TunnelSocket socket, const sockaddr* name, Tunne
     bool wanted = false;
     {
         std::lock_guard<std::mutex> lock(g_tunnelMutex);
-        wanted = g_tunnelState.active && std::chrono::steady_clock::now() >= g_tunnelState.retryAfter;
+        wanted = g_tunnelState.active;
         if (wanted) proxy = g_tunnelState.proxy;
     }
 
@@ -110,13 +107,8 @@ int TUNNEL_CALL tunneledConnect(TunnelSocket socket, const sockaddr* name, Tunne
                 return 0;
             }
 
-            log::warn("Tunnel to {} failed in {} ms: {}; connecting directly for a while",
-                      tunnel::hostPort(*target), milliseconds, error);
-            {
-                std::lock_guard<std::mutex> lock(g_tunnelMutex);
-                g_tunnelState.retryAfter =
-                    std::chrono::steady_clock::now() + std::chrono::minutes(1);
-            }
+            log::warn("Tunnel to {} failed in {} ms: {}", tunnel::hostPort(*target),
+                      milliseconds, error);
             // The socket leads to the proxy or nowhere, so it cannot become a
             // direct connection: report a failure and let the caller retry.
             ::shutdown(socket, kShutdownBoth);
@@ -219,7 +211,8 @@ struct ResolvedProxy {
     std::string url;
 };
 
-ResolvedProxy resolveProxy(Mod* mod) {
+/// `requireEnabled` is false for the tunnel, which has its own switch.
+ResolvedProxy resolveProxy(Mod* mod, bool requireEnabled = true) {
     ResolvedProxy resolved;
 
     const auto raw = mod->getSettingValue<std::string>("proxy-address");
@@ -229,7 +222,7 @@ ResolvedProxy resolveProxy(Mod* mod) {
     }
 
     resolved.enabled = mod->getSettingValue<bool>("enabled");
-    if (!resolved.enabled) return resolved;
+    if (requireEnabled && !resolved.enabled) return resolved;
 
     const auto endpoint = parseProxyEndpoint(raw);
     if (!endpoint) {
@@ -315,15 +308,17 @@ void configureRequest(web::WebRequest& request) {
 /// changed in between.
 void refreshTunnel() {
     auto mod = Mod::get();
-    const auto resolved = resolveProxy(mod);
-    const bool wanted =
-        resolved.enabled && resolved.valid && mod->getSettingValue<bool>("tunnel-tcp");
+    const bool wanted = mod->getSettingValue<bool>("tunnel-tcp");
+    // The tunnel has its own switch: it works even when the web proxy is off.
+    const auto resolved = resolveProxy(mod, false);
 
     TunnelProxy proxy;
     std::string problem;
     if (wanted) {
         const auto kind = tunnel::kindFor(resolved.kind);
-        if (!kind) {
+        if (resolved.host.empty() || resolved.port == 0 || !resolved.valid) {
+            problem = "no usable proxy address is set";
+        } else if (!kind) {
             problem = "it needs an HTTP or SOCKS5 proxy";
         } else {
             proxy.kind = *kind;
