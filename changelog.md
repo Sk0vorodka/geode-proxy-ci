@@ -1,6 +1,6 @@
 # v0.5.0
 
-* The TCP tunnel now also works on Android: there `connect` is hooked in libc through Geode's hook API, so every TCP connection of the game to a public address goes through the configured HTTP or SOCKS5 proxy. Private addresses and the proxy itself stay direct, and a failing proxy falls back to direct connections for a minute. On Windows only Globed's own connections are redirected, as before.
+* The TCP tunnel now also works on Android: there the `connect` entry in Globed's global offset table is redirected, the ELF counterpart of the Windows import table patch. Only that one pointer changes, no code is patched, and nothing else in the process is affected. Private addresses and the proxy itself stay direct, and a failing proxy falls back to direct connections for a minute.
 * Shared the time limit of one connection attempt between the Windows and POSIX tunnel code.
 
 # v0.4.0

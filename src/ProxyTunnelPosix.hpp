@@ -1,8 +1,11 @@
 #pragma once
 
 #include <arpa/inet.h>
+#include <elf.h>
+#include <link.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -405,6 +408,118 @@ inline bool connectThroughProxy(Socket socket, tunnel::Target const& target, Pro
         return exchangeSocks5(socket, target, proxy, exchangeDeadline, error);
     }
     return exchangeHttpConnect(socket, target, proxy, exchangeDeadline, error);
+}
+
+// Import table patching. A mod is an ELF shared object here, so instead of
+// Windows' import address table its global offset table is redirected: one
+// pointer changes, no code is patched, and only the given module is affected.
+
+#if defined(__LP64__)
+inline std::size_t relocationSymbol(ElfW(Xword) info) { return ELF64_R_SYM(info); }
+inline unsigned relocationType(ElfW(Xword) info) { return ELF64_R_TYPE(info); }
+constexpr unsigned kJumpSlot = R_AARCH64_JUMP_SLOT;
+constexpr unsigned kGlobalData = R_AARCH64_GLOB_DAT;
+constexpr unsigned kAbsolute = R_AARCH64_ABS64;
+#else
+inline std::size_t relocationSymbol(ElfW(Xword) info) { return ELF32_R_SYM(info); }
+inline unsigned relocationType(ElfW(Xword) info) { return ELF32_R_TYPE(info); }
+constexpr unsigned kJumpSlot = R_ARM_JUMP_SLOT;
+constexpr unsigned kGlobalData = R_ARM_GLOB_DAT;
+constexpr unsigned kAbsolute = R_ARM_ABS32;
+#endif
+
+/// The loaded module whose path ends with `name`, as the dynamic linker sees
+/// it, or null.
+inline void* findLoadedModule(std::string const& name) {
+    if (name.empty()) return nullptr;
+    struct State {
+        std::string const& suffix;
+        void* base = nullptr;
+    } state{name};
+
+    dl_iterate_phdr(
+        +[](dl_phdr_info* info, std::size_t, void* data) -> int {
+            auto& state = *static_cast<State*>(data);
+            const std::string_view path(info->dlpi_name ? info->dlpi_name : "");
+            if (path.size() >= state.suffix.size() &&
+                path.compare(path.size() - state.suffix.size(), state.suffix.size(),
+                             state.suffix) == 0) {
+                state.base = reinterpret_cast<void*>(info->dlpi_addr);
+                return 1;
+            }
+            return 0;
+        },
+        &state);
+    return state.base;
+}
+
+/// Value of a dynamic section entry of a loaded module, already relocated by
+/// the linker, or 0.
+inline std::uintptr_t dynamicEntry(void* module, std::intptr_t tag) {
+    const auto* base = static_cast<const std::uint8_t*>(module);
+    const auto* header = reinterpret_cast<const ElfW(Ehdr)*>(base);
+    const auto* programHeaders = reinterpret_cast<const ElfW(Phdr)*>(base + header->e_phoff);
+    for (int i = 0; i < header->e_phnum; ++i) {
+        if (programHeaders[i].p_type != PT_DYNAMIC) continue;
+        const auto* dynamic = reinterpret_cast<const ElfW(Dyn)*>(base + programHeaders[i].p_vaddr);
+        for (; dynamic->d_tag != DT_NULL; ++dynamic) {
+            if (dynamic->d_tag == tag) return dynamic->d_un.d_ptr;
+        }
+    }
+    return 0;
+}
+
+/// Points the calls of `module` to `symbol` (for example "connect") at
+/// `replacement` and returns the previous target, or null when the module does
+/// not import it. Only a global offset table entry changes.
+inline void* patchImport(void* module, const char* symbol, void* replacement) {
+    if (!module) return nullptr;
+    const auto base = reinterpret_cast<std::uintptr_t>(module);
+    const auto* symbols = reinterpret_cast<const ElfW(Sym)*>(dynamicEntry(module, DT_SYMTAB));
+    const auto* strings = reinterpret_cast<const char*>(dynamicEntry(module, DT_STRTAB));
+    if (!symbols || !strings) return nullptr;
+
+#if defined(__LP64__)
+    using Relocation = ElfW(Rela);
+    constexpr std::intptr_t kRelocations = DT_RELA;
+    constexpr std::intptr_t kRelocationSize = DT_RELASZ;
+#else
+    using Relocation = ElfW(Rel);
+    constexpr std::intptr_t kRelocations = DT_REL;
+    constexpr std::intptr_t kRelocationSize = DT_RELSZ;
+#endif
+
+    constexpr std::intptr_t tables[][2] = {{DT_JMPREL, DT_PLTRELSZ},
+                                          {kRelocations, kRelocationSize}};
+    for (const auto& table : tables) {
+        const auto entries = dynamicEntry(module, table[0]);
+        const auto size = dynamicEntry(module, table[1]);
+        if (!entries || !size) continue;
+
+        for (std::uintptr_t offset = 0; offset + sizeof(Relocation) <= size;
+             offset += sizeof(Relocation)) {
+            const auto* relocation = reinterpret_cast<const Relocation*>(entries + offset);
+            const unsigned type = relocationType(relocation->r_info);
+            if (type != kJumpSlot && type != kGlobalData && type != kAbsolute) continue;
+            const ElfW(Sym)& imported = symbols[relocationSymbol(relocation->r_info)];
+            if (std::strcmp(strings + imported.st_name, symbol) != 0) continue;
+
+            auto** slot = reinterpret_cast<void**>(base + relocation->r_offset);
+            void* previous = *slot;
+            const long pageSize = sysconf(_SC_PAGESIZE);
+            void* page = reinterpret_cast<void*>(
+                reinterpret_cast<std::uintptr_t>(slot) &
+                ~static_cast<std::uintptr_t>(pageSize - 1));
+            if (mprotect(page, static_cast<std::size_t>(pageSize), PROT_READ | PROT_WRITE) != 0) {
+                return nullptr;
+            }
+            *slot = replacement;
+            // The page stays writable: with lazy binding the linker fills in
+            // other symbols of the same page later.
+            return previous;
+        }
+    }
+    return nullptr;
 }
 
 } // namespace tunnelposix

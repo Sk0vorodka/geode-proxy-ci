@@ -80,7 +80,7 @@
         "tunnel-tcp": {
             "type": "bool",
             "name": "Tunnel TCP through the proxy",
-            "description": "Windows and Android. Sends TCP connections to public addresses through the HTTP or SOCKS5 proxy above instead of the direct route: on Windows Globed's connections, on Android every TCP connection of the game. Needs an HTTP or SOCKS5 proxy type. For Globed choose TCP as its Preferred Protocol. If the proxy stops working, connections go direct again for a minute.",
+            "description": "Windows and Android. Sends Globed's TCP connections to public addresses through the HTTP or SOCKS5 proxy above instead of the direct route. Needs an HTTP or SOCKS5 proxy type and Globed's Preferred Protocol set to TCP. If the proxy stops working, connections go direct again for a minute.",
             "default": false
         },
         "globed-protocol": {
