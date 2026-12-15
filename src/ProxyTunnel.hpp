@@ -2,6 +2,7 @@
 
 #include "ProxyConfig.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -338,5 +339,94 @@ inline std::optional<std::size_t> socks5ReplyTailSize(std::uint8_t addressType) 
 }
 
 inline bool socks5ReplySucceeded(std::uint8_t reply) { return reply == 0x00; }
+
+// SOCKS5 UDP ASSOCIATE (RFC 1928 section 7).
+
+/// The UDP ASSOCIATE request. The client sends no destination, so all fields
+/// are zero; the association is created with the address type the reply uses.
+inline std::vector<std::uint8_t> socks5UdpAssociate() {
+    return {0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+}
+
+/// A parsed SOCKS5 reply with an IP address (UDP ASSOCIATE and replies to it).
+struct Socks5Reply {
+    std::uint8_t reply = 0;
+    std::uint8_t addressType = 0;
+    Target bound{};
+};
+
+/// Parses the reply that follows the 2-byte version and reply codes.
+/// Returns std::nullopt on a malformed or domain-typed reply.
+inline std::optional<Socks5Reply> parseSocks5Reply(const std::uint8_t* data, std::size_t size) {
+    if (size < 4) return std::nullopt;
+    if (data[0] != 0x05) return std::nullopt;
+    Socks5Reply out;
+    out.reply = data[1];
+    out.addressType = data[3];
+    if (data[3] == 0x01 && size >= 10) {
+        out.bound.family = Family::IPv4;
+        std::copy(data + 4, data + 8, out.bound.bytes.begin());
+        out.bound.port = static_cast<std::uint16_t>((data[8] << 8) | data[9]);
+        return out;
+    }
+    if (data[3] == 0x04 && size >= 22) {
+        out.bound.family = Family::IPv6;
+        std::copy(data + 4, data + 20, out.bound.bytes.begin());
+        out.bound.port = static_cast<std::uint16_t>((data[20] << 8) | data[21]);
+        return out;
+    }
+    return std::nullopt;
+}
+
+/// Wraps one datagram for a SOCKS5 UDP association. The header is the RFC 1928
+/// UDP request header: reserved (two zero bytes), fragment (zero, no
+/// fragmentation), address type and destination, then the payload.
+inline std::vector<std::uint8_t> socks5UdpWrap(Target const& destination,
+                                                const std::uint8_t* payload,
+                                                std::size_t size) {
+    std::vector<std::uint8_t> out;
+    const std::size_t addressSize = destination.family == Family::IPv4 ? 4 : 16;
+    out.reserve(4 + addressSize + 2 + size);
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(0); // fragment: standalone
+    out.push_back(destination.family == Family::IPv4 ? 0x01 : 0x04);
+    out.insert(out.end(), destination.bytes.begin(), destination.bytes.begin() + addressSize);
+    out.push_back(static_cast<std::uint8_t>(destination.port >> 8));
+    out.push_back(static_cast<std::uint8_t>(destination.port & 0xFF));
+    out.insert(out.end(), payload, payload + size);
+    return out;
+}
+
+/// A datagram read from a SOCKS5 UDP association: the sender and its payload.
+/// The payload points into the buffer passed to unwrap.
+struct Socks5Datagram {
+    Target sender{};
+    std::size_t payloadOffset = 0;
+};
+
+/// Reads the header of a datagram from the association. Fragments and domain
+/// addresses are rejected: the client never sends them and cannot reassemble.
+inline std::optional<Socks5Datagram> socks5UdpUnwrap(const std::uint8_t* data, std::size_t size) {
+    if (size < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0) return std::nullopt;
+    Socks5Datagram out;
+    if (data[3] == 0x01) {
+        if (size < 10) return std::nullopt;
+        out.sender.family = Family::IPv4;
+        std::copy(data + 4, data + 8, out.sender.bytes.begin());
+        out.sender.port = static_cast<std::uint16_t>((data[8] << 8) | data[9]);
+        out.payloadOffset = 10;
+        return out;
+    }
+    if (data[3] == 0x04) {
+        if (size < 22) return std::nullopt;
+        out.sender.family = Family::IPv6;
+        std::copy(data + 4, data + 20, out.sender.bytes.begin());
+        out.sender.port = static_cast<std::uint16_t>((data[20] << 8) | data[21]);
+        out.payloadOffset = 22;
+        return out;
+    }
+    return std::nullopt;
+}
 
 } // namespace tunnel

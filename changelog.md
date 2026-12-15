@@ -1,3 +1,8 @@
+# v0.6.0
+
+* The tunnel now covers UDP as well as TCP: with a SOCKS5 or SOCKS5H proxy, Globed's datagrams to public addresses (the official client's game transport, server pings) go through a SOCKS5 UDP association, and while the tunnel is on they never fall back to direct. UDP cannot go through an HTTP proxy; with an HTTP proxy type, UDP to public addresses fails while the tunnel is on.
+* On Android the UDP detours redirect Globed's `sendto`/`recvfrom`/`close` entries in its global offset table as well (bionic implements `send`/`recv` on top of `sendto`/`recvfrom`); on Windows `send`, `recv`, `sendto`, `recvfrom` and `closesocket` are redirected alongside `connect`.
+
 # v0.5.1
 
 * The TCP tunnel no longer falls back to direct connections when the proxy fails: while it is on, a connection either goes through the proxy or fails, and the reason is logged.

@@ -151,6 +151,17 @@ inline int socketFamily(SOCKET socket) {
     return info.iAddressFamily;
 }
 
+/// Address family of a stream or datagram socket.
+inline int socketType(SOCKET socket) {
+    int type = 0;
+    int length = sizeof(type);
+    if (getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) ==
+        SOCKET_ERROR) {
+        return 0;
+    }
+    return type;
+}
+
 /// The proxy's address as seen from `socket`: an IPv4 proxy is expressed in
 /// IPv4-mapped form on a dual-stack IPv6 socket. False when the socket cannot
 /// reach the proxy at all.
@@ -179,9 +190,10 @@ inline bool proxyAddressFor(SOCKET socket, Proxy const& proxy, sockaddr_storage&
     return false;
 }
 
-/// Whether a `connect` call with these arguments should go through the proxy.
+/// Whether a `connect`/`sendto` call with these arguments should go through
+/// the proxy. `requiredType` is SOCK_STREAM or SOCK_DGRAM.
 inline bool shouldTunnel(SOCKET socket, const sockaddr* name, int namelen, Proxy const& proxy,
-                         char const*& reason) {
+                         char const*& reason, int requiredType = SOCK_STREAM) {
     const auto target = targetFrom(name, namelen);
     if (!target) {
         reason = "not an internet socket";
@@ -192,8 +204,8 @@ inline bool shouldTunnel(SOCKET socket, const sockaddr* name, int namelen, Proxy
     int typeLength = sizeof(type);
     if (getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &typeLength) ==
             SOCKET_ERROR ||
-        type != SOCK_STREAM) {
-        reason = "not a stream socket";
+        type != requiredType) {
+        reason = requiredType == SOCK_STREAM ? "not a stream socket" : "not a datagram socket";
         return false;
     }
 
@@ -219,6 +231,63 @@ inline bool shouldTunnel(SOCKET socket, const sockaddr* name, int namelen, Proxy
         return false;
     }
     return true;
+}
+
+inline void closeSocket(SOCKET socket) { ::closesocket(socket); }
+
+/// A new TCP socket of the given address family (AF_INET or AF_INET6), or
+/// INVALID_SOCKET.
+inline SOCKET createTcpSocket(int family) {
+    return ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+}
+
+inline bool setNonBlocking(SOCKET socket, bool on) {
+    u_long mode = on ? 1 : 0;
+    return ioctlsocket(socket, FIONBIO, &mode) == 0;
+}
+
+/// Calls `connect` once and reports the error text on failure.
+inline bool connectRaw(SOCKET socket, const sockaddr* address, int length, std::string& error) {
+    if (::connect(socket, address, length) == SOCKET_ERROR) {
+        error = "cannot connect (WSA " + std::to_string(WSAGetLastError()) + ")";
+        return false;
+    }
+    return true;
+}
+
+/// Maps a sockaddr for a socket of `socket`: an IPv4 address on a dual-stack
+/// IPv6 socket is turned into IPv4-mapped form, which is what such a socket
+/// accepts. False when the socket cannot reach that address family.
+inline bool mapAddressForSocket(SOCKET socket, sockaddr_storage const& in, int inLength,
+                                sockaddr_storage& out, int& outLength) {
+    const int family = socketFamily(socket);
+    if (family == AF_UNSPEC) return false;
+    if (family == in.ss_family) {
+        out = in;
+        outLength = inLength;
+        return true;
+    }
+    if (family == AF_INET6 && in.ss_family == AF_INET) {
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&in);
+        auto* mapped = reinterpret_cast<sockaddr_in6*>(&out);
+        std::memset(&out, 0, sizeof(out));
+        mapped->sin6_family = AF_INET6;
+        mapped->sin6_port = v4->sin_port;
+        mapped->sin6_addr.s6_addr[10] = 0xff;
+        mapped->sin6_addr.s6_addr[11] = 0xff;
+        std::memcpy(&mapped->sin6_addr.s6_addr[12], &v4->sin_addr, 4);
+        outLength = sizeof(sockaddr_in6);
+        return true;
+    }
+    return false;
+}
+
+/// A tunnel target as a sockaddr for `socket` (mapped when needed).
+inline bool mapTargetForSocket(SOCKET socket, tunnel::Target const& target,
+                               sockaddr_storage& out, int& outLength) {
+    int rawLength = 0;
+    const sockaddr_storage raw = toSockaddr(target, rawLength);
+    return mapAddressForSocket(socket, raw, rawLength, out, outLength);
 }
 
 /// Waits until the socket can be read or written, or a pending connection
@@ -341,8 +410,43 @@ inline bool exchangeHttpConnect(SOCKET socket, tunnel::Target const& target, Pro
     return false;
 }
 
-inline bool exchangeSocks5(SOCKET socket, tunnel::Target const& target, Proxy const& proxy,
-                           Deadline& deadline, std::string& error) {
+/// Connects `socket` to the proxy's address. Works for blocking and
+/// non-blocking sockets; one attempt is bounded by `deadline`.
+inline bool connectSocketToProxy(SOCKET socket, sockaddr_storage const& address, int length,
+                                 Deadline& deadline, std::string& error) {
+    if (::connect(socket, reinterpret_cast<const sockaddr*>(&address), length) == SOCKET_ERROR) {
+        // A non-blocking socket reports an unfinished connection this way.
+        const int code = WSAGetLastError();
+        if (code != WSAEWOULDBLOCK) {
+            error = "cannot connect to the proxy (WSA " + std::to_string(code) + ")";
+            return false;
+        }
+        for (;;) {
+            if (!waitSocket(socket, true, deadline)) {
+                error = "timed out connecting to the proxy";
+                return false;
+            }
+            const int pending = socketError(socket);
+            // Windows reports a socket as writable before its connection is
+            // finished, so keep waiting instead of trusting `select`.
+            if (pending == WSAEWOULDBLOCK) {
+                ::Sleep(2);
+                continue;
+            }
+            if (pending != 0) {
+                error = "cannot connect to the proxy (WSA " + std::to_string(pending) + ")";
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+/// Performs the greeting and authentication of a SOCKS5 connection. The same
+/// exchange precedes CONNECT and UDP ASSOCIATE.
+inline bool socks5Handshake(SOCKET socket, Proxy const& proxy, Deadline& deadline,
+                            std::string& error) {
     const bool withAuth = !proxy.username.empty();
     if (!sendAll(socket, tunnel::socks5Greeting(withAuth), deadline)) {
         error = "the proxy stopped accepting the SOCKS5 greeting";
@@ -374,11 +478,13 @@ inline bool exchangeSocks5(SOCKET socket, tunnel::Target const& target, Proxy co
             return false;
         }
     }
+    return true;
+}
 
-    if (!sendAll(socket, tunnel::socks5Connect(target), deadline)) {
-        error = "the proxy stopped accepting the SOCKS5 connect request";
-        return false;
-    }
+/// Reads the reply to a SOCKS5 request (CONNECT or UDP ASSOCIATE) and returns
+/// the bound address. A refusal is reported as an error.
+inline bool socks5ReadReply(SOCKET socket, Deadline& deadline, tunnel::Socks5Reply& reply,
+                            std::string& error) {
     std::uint8_t header[4] = {};
     if (!receiveExact(socket, header, sizeof(header), deadline)) {
         error = "the proxy closed the connection instead of replying to the SOCKS5 request";
@@ -388,19 +494,40 @@ inline bool exchangeSocks5(SOCKET socket, tunnel::Target const& target, Proxy co
         error = "malformed SOCKS5 reply from the proxy";
         return false;
     }
-    if (!tunnel::socks5ReplySucceeded(header[1])) {
-        error = "the proxy could not connect to the target (SOCKS5 reply " +
-                std::to_string(header[1]) + ")";
-        return false;
-    }
     const auto tail = tunnel::socks5ReplyTailSize(header[3]);
     if (!tail) {
         error = "unexpected address type in the SOCKS5 reply";
         return false;
     }
-    std::vector<std::uint8_t> bound(*tail);
-    if (!receiveExact(socket, bound.data(), bound.size(), deadline)) {
+    std::vector<std::uint8_t> rest(4 + *tail);
+    std::copy(header, header + 4, rest.begin());
+    if (!receiveExact(socket, rest.data() + 4, *tail, deadline)) {
         error = "the proxy closed the connection before finishing its SOCKS5 reply";
+        return false;
+    }
+    const auto parsed = tunnel::parseSocks5Reply(rest.data(), rest.size());
+    if (!parsed) {
+        error = "malformed SOCKS5 reply from the proxy";
+        return false;
+    }
+    reply = *parsed;
+    if (!tunnel::socks5ReplySucceeded(reply.reply)) {
+        error = "the proxy refused the SOCKS5 request (reply " + std::to_string(reply.reply) + ")";
+        return false;
+    }
+    return true;
+}
+
+inline bool exchangeSocks5(SOCKET socket, tunnel::Target const& target, Proxy const& proxy,
+                           Deadline& deadline, std::string& error) {
+    if (!socks5Handshake(socket, proxy, deadline, error)) return false;
+    if (!sendAll(socket, tunnel::socks5Connect(target), deadline)) {
+        error = "the proxy stopped accepting the SOCKS5 connect request";
+        return false;
+    }
+    tunnel::Socks5Reply reply;
+    if (!socks5ReadReply(socket, deadline, reply, error)) {
+        error = "the proxy could not connect to the target (" + error + ")";
         return false;
     }
     return true;
@@ -408,6 +535,23 @@ inline bool exchangeSocks5(SOCKET socket, tunnel::Target const& target, Proxy co
 
 constexpr int kConnectTimeoutMs = 7000;
 constexpr int kExchangeTimeoutMs = 7000;
+
+/// Opens a SOCKS5 UDP association on `control` (a socket already connected to
+/// the proxy) and returns the address the proxy relayed datagrams to. The
+/// control socket has to stay open for as long as the association is used.
+inline bool startUdpAssociation(SOCKET control, Proxy const& proxy, tunnel::Socks5Reply& reply,
+                                std::string& error) {
+    Deadline deadline(kExchangeTimeoutMs);
+    if (!socks5Handshake(control, proxy, deadline, error)) return false;
+    if (!sendAll(control, tunnel::socks5UdpAssociate(), deadline)) {
+        error = "the proxy stopped accepting the UDP ASSOCIATE request";
+        return false;
+    }
+    if (!socks5ReadReply(control, deadline, reply, error)) return false;
+    // A proxy may report 0.0.0.0 as the relay when it expects the address the
+    // client used to reach it; the caller substitutes it.
+    return true;
+}
 
 /// Connects `socket` to the proxy and makes it relay to `target`. Returns false
 /// with a reason when the proxy could not be reached or refused; the socket is
@@ -422,32 +566,8 @@ inline bool connectThroughProxy(SOCKET socket, tunnel::Target const& target, Pro
     }
 
     Deadline connectDeadline(kConnectTimeoutMs);
-    if (::connect(socket, reinterpret_cast<const sockaddr*>(&proxyAddress), proxyLength) ==
-        SOCKET_ERROR) {
-        // A non-blocking socket reports an unfinished connection this way.
-        const int code = WSAGetLastError();
-        if (code != WSAEWOULDBLOCK) {
-            error = "cannot connect to the proxy (WSA " + std::to_string(code) + ")";
-            return false;
-        }
-        for (;;) {
-            if (!waitSocket(socket, true, connectDeadline)) {
-                error = "timed out connecting to the proxy";
-                return false;
-            }
-            const int pending = socketError(socket);
-            // Windows reports a socket as writable before its connection is
-            // finished, so keep waiting instead of trusting `select`.
-            if (pending == WSAEWOULDBLOCK) {
-                ::Sleep(2);
-                continue;
-            }
-            if (pending != 0) {
-                error = "cannot connect to the proxy (WSA " + std::to_string(pending) + ")";
-                return false;
-            }
-            break;
-        }
+    if (!connectSocketToProxy(socket, proxyAddress, proxyLength, connectDeadline, error)) {
+        return false;
     }
 
     Deadline exchangeDeadline(kExchangeTimeoutMs);

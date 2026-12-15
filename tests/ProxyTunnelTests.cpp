@@ -232,6 +232,46 @@ int main() {
     CHECK(tunnel::socks5ReplySucceeded(0x00));
     CHECK(!tunnel::socks5ReplySucceeded(0x05));
 
+    // SOCKS5 UDP ASSOCIATE (RFC 1928 section 7).
+    CHECK(hex(tunnel::socks5UdpAssociate()) == "05030001000000000000");
+
+    const std::uint8_t replyV4[] = {0x05, 0x00, 0x00, 0x01, 0xc9, 0x08, 0x57, 0x65, 0x12, 0x34};
+    CHECK(tunnel::socks5ReplyTailSize(replyV4[3]) == 6);
+    const auto parsedReply4 = tunnel::parseSocks5Reply(replyV4, sizeof(replyV4));
+    CHECK(parsedReply4 && parsedReply4->reply == 0 && parsedReply4->bound.family == tunnel::Family::IPv4);
+    CHECK(tunnel::hostPort(parsedReply4->bound) == "201.8.87.101:4660");
+    CHECK(!tunnel::parseSocks5Reply(replyV4, 9));
+    CHECK(tunnel::parseSocks5Reply(replyV4, 9) == std::nullopt);
+    CHECK(!tunnel::parseSocks5Reply(nullptr, 0));
+    const std::uint8_t replyRefused[] = {0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+    const auto refused = tunnel::parseSocks5Reply(replyRefused, sizeof(replyRefused));
+    CHECK(refused && refused->reply == 0x07);
+    std::uint8_t replyBadVersion[] = {0x04, 0x00, 0x00, 0x01, 1, 2, 3, 4, 0, 0};
+    CHECK(!tunnel::parseSocks5Reply(replyBadVersion, sizeof(replyBadVersion)));
+
+    // Datagram wrapping for an association.
+    const std::uint8_t payload[] = {'o', 'k'};
+    const auto wrapped = tunnel::socks5UdpWrap(ipv4("1.1.1.1", 53), payload, sizeof(payload));
+    CHECK(hex(wrapped) == "000000010101010100356f6b");
+    const auto unwrapped = tunnel::socks5UdpUnwrap(wrapped.data(), wrapped.size());
+    CHECK(unwrapped && unwrapped->payloadOffset == 10);
+    CHECK(tunnel::hostPort(unwrapped->sender) == "1.1.1.1:53");
+    CHECK(wrapped[unwrapped->payloadOffset] == 'o' && wrapped[unwrapped->payloadOffset + 1] == 'k');
+
+    const auto wrapped6 = tunnel::socks5UdpWrap(ipv6(0x2a, 0x01, 5401), payload, sizeof(payload));
+    CHECK(wrapped6.size() == 22 + sizeof(payload));
+    const auto unwrapped6 = tunnel::socks5UdpUnwrap(wrapped6.data(), wrapped6.size());
+    CHECK(unwrapped6 && unwrapped6->payloadOffset == 22 &&
+          unwrapped6->sender.family == tunnel::Family::IPv6 && unwrapped6->sender.port == 5401);
+
+    // Only standalone datagrams with an IP address are accepted.
+    const std::uint8_t fragment[] = {0, 0, 1, 1, 1, 2, 3, 4, 0, 53, 9};
+    CHECK(!tunnel::socks5UdpUnwrap(fragment, sizeof(fragment)));
+    const std::uint8_t domain[] = {0, 0, 0, 3, 3, 'a', 'b', 'c', 0, 53, 9};
+    CHECK(!tunnel::socks5UdpUnwrap(domain, sizeof(domain)));
+    CHECK(!tunnel::socks5UdpUnwrap(wrapped.data(), 9));
+    CHECK(tunnel::socks5UdpUnwrap(wrapped.data(), wrapped.size() - 1).has_value());
+
     // Socket addresses and the proxy from settings.
     WSADATA data{};
     CHECK(WSAStartup(MAKEWORD(2, 2), &data) == 0);

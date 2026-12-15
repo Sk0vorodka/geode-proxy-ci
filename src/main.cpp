@@ -3,6 +3,7 @@
 #include "ProxyTunnelWin.hpp"
 #elif defined(__ANDROID__)
 #include "ProxyTunnelPosix.hpp"
+#include <fcntl.h>
 #endif
 
 #include "GlobedConfig.hpp"
@@ -15,14 +16,19 @@
 #include <Geode/ui/Notification.hpp>
 #include <Geode/utils/web.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,11 +46,16 @@ namespace tunnelsock = tunnelwin;
 using TunnelSocket = SOCKET;
 using TunnelLength = int;
 #define TUNNEL_CALL WINAPI
+constexpr int kUdpFlagsPeek = MSG_PEEK;
 #else
 namespace tunnelsock = tunnelposix;
 using TunnelSocket = tunnelposix::Socket;
 using TunnelLength = socklen_t;
 #define TUNNEL_CALL
+#ifndef MSG_PEEK
+#define MSG_PEEK 0x02
+#endif
+constexpr int kUdpFlagsPeek = MSG_PEEK;
 #endif
 
 using TunnelProxy = tunnelsock::Proxy;
@@ -62,22 +73,405 @@ bool g_tunnelInstalled = false;
 #ifdef _WIN32
 constexpr int kShutdownBoth = SD_BOTH;
 constexpr int kConnectFailed = SOCKET_ERROR;
+constexpr TunnelSocket kInvalidTunnelSocket = INVALID_SOCKET;
 inline void setConnectFailedError() { WSASetLastError(WSAECONNREFUSED); }
 #else
 constexpr int kShutdownBoth = SHUT_RDWR;
 constexpr int kConnectFailed = -1;
+constexpr TunnelSocket kInvalidTunnelSocket = -1;
 inline void setConnectFailedError() { errno = ECONNREFUSED; }
 #endif
+
+#ifdef _WIN32
+inline long long rawSend(TunnelSocket s, const void* data, std::size_t len, int flags) {
+    return ::send(s, static_cast<const char*>(data), static_cast<int>(len), flags);
+}
+inline long long rawRecv(TunnelSocket s, void* data, std::size_t len, int flags) {
+    return ::recv(s, static_cast<char*>(data), static_cast<int>(len), flags);
+}
+inline long long rawSendTo(TunnelSocket s, const void* data, std::size_t len, int flags,
+                           const sockaddr* to, TunnelLength tolen) {
+    return ::sendto(s, static_cast<const char*>(data), static_cast<int>(len), flags, to, tolen);
+}
+inline long long rawRecvFrom(TunnelSocket s, void* data, std::size_t len, int flags, sockaddr* from,
+                             TunnelLength* fromlen) {
+    return ::recvfrom(s, static_cast<char*>(data), static_cast<int>(len), flags, from, fromlen);
+}
+#else
+inline long long rawSend(TunnelSocket s, const void* data, std::size_t len, int flags) {
+    return ::send(s, data, len, flags);
+}
+inline long long rawRecv(TunnelSocket s, void* data, std::size_t len, int flags) {
+    return ::recv(s, data, len, flags);
+}
+inline long long rawSendTo(TunnelSocket s, const void* data, std::size_t len, int flags,
+                           const sockaddr* to, TunnelLength tolen) {
+    return ::sendto(s, data, len, flags, to, tolen);
+}
+inline long long rawRecvFrom(TunnelSocket s, void* data, std::size_t len, int flags, sockaddr* from,
+                             TunnelLength* fromlen) {
+    return ::recvfrom(s, data, len, flags, from, fromlen);
+}
+#endif
+
+/// Snapshot of the tunnel settings for one call from the detours.
+inline bool tunnelWanted(TunnelProxy& proxy) {
+    std::lock_guard<std::mutex> lock(g_tunnelMutex);
+    if (!g_tunnelState.active) return false;
+    proxy = g_tunnelState.proxy;
+    return true;
+}
+
+/// One UDP socket connected to a SOCKS5 proxy relay. The association lives as
+/// long as the socket: the control connection that created it must stay open.
+struct UdpAssociation {
+    TunnelSocket control = kInvalidTunnelSocket;
+    tunnel::Target relay{};
+    /// The socket was connected to the relay by `connect`; datagrams travel
+    /// with `send`/`recv`. Otherwise the socket is unconnected and datagrams
+    /// use the relay's sockaddr with `sendto`/`recvfrom`.
+    bool connectedMode = false;
+    std::optional<tunnel::Target> defaultTarget;
+
+    UdpAssociation() = default;
+    UdpAssociation(UdpAssociation const&) = delete;
+    UdpAssociation& operator=(UdpAssociation const&) = delete;
+    ~UdpAssociation() {
+        if (control != kInvalidTunnelSocket) {
+            tunnelsock::closeSocket(control);
+            control = kInvalidTunnelSocket;
+        }
+    }
+};
+
+std::mutex g_udpMutex;
+std::unordered_map<TunnelSocket, std::shared_ptr<UdpAssociation>> g_udpAssociations;
+
+/// Throttled warning so a broken proxy does not flood the log.
+void warnUdpThrottled(std::string const& message) {
+    static std::mutex mutex;
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex);
+    if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(5)) return;
+    last = now;
+    log::warn("{}", message);
+}
+
+bool isZeroAddress(tunnel::Target const& target) {
+    const std::size_t length = target.family == tunnel::Family::IPv4 ? 4 : 16;
+    for (std::size_t i = 0; i < length; ++i) {
+        if (target.bytes[i] != 0) return false;
+    }
+    return true;
+}
+
+/// Proxy's own address as a target, for comparing and as a relay fallback.
+std::optional<tunnel::Target> proxyTargetOf(TunnelProxy const& proxy) {
+    if (proxy.addressLength == 0) return std::nullopt;
+    return tunnelsock::targetFrom(reinterpret_cast<const sockaddr*>(&proxy.address),
+                                  static_cast<TunnelLength>(proxy.addressLength));
+}
+
+/// Whether a datagram destination is one the proxy should carry. Private
+/// addresses and the proxy itself stay direct.
+bool shouldTunnelUdp(tunnel::Target const& target, TunnelProxy const& proxy) {
+    if (!tunnel::isPublic(target)) return false;
+    const auto own = proxyTargetOf(proxy);
+    if (own && tunnelsock::sameTarget(target, *own)) return false;
+    return true;
+}
+
+std::shared_ptr<UdpAssociation> findUdpAssociation(TunnelSocket socket) {
+    std::lock_guard<std::mutex> lock(g_udpMutex);
+    auto it = g_udpAssociations.find(socket);
+    return it == g_udpAssociations.end() ? nullptr : it->second;
+}
+
+void closeUdpAssociation(TunnelSocket socket) {
+    std::shared_ptr<UdpAssociation> association;
+    {
+        std::lock_guard<std::mutex> lock(g_udpMutex);
+        auto it = g_udpAssociations.find(socket);
+        if (it == g_udpAssociations.end()) return;
+        association = std::move(it->second);
+        g_udpAssociations.erase(it);
+    }
+    if (association && association->control != kInvalidTunnelSocket) {
+        tunnelsock::closeSocket(association->control);
+        association->control = kInvalidTunnelSocket;
+    }
+}
+
+/// Opens the control connection, asks the proxy for a UDP association and
+/// optionally connects the data socket to the relay.
+std::shared_ptr<UdpAssociation> openUdpAssociation(
+    TunnelSocket data, TunnelProxy const& proxy,
+    std::optional<tunnel::Target> const& defaultTarget, bool connectData, std::string& error) {
+    if (proxy.kind != tunnel::Kind::Socks5) {
+        error = "UDP tunnelling needs a SOCKS5 proxy (SOCKS5 or SOCKS5H), the configured one is HTTP";
+        return nullptr;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    const TunnelSocket control = tunnelsock::createTcpSocket(proxy.address.ss_family);
+    if (control == kInvalidTunnelSocket) {
+        error = "cannot create the control socket";
+        return nullptr;
+    }
+    auto fail = [&](std::string const& why) -> std::shared_ptr<UdpAssociation> {
+        tunnelsock::closeSocket(control);
+        error = why;
+        return nullptr;
+    };
+
+    {
+        tunnel::Deadline deadline(tunnelsock::kConnectTimeoutMs);
+        if (!tunnelsock::connectSocketToProxy(
+                control, proxy.address, static_cast<TunnelLength>(proxy.addressLength), deadline,
+                error)) {
+            return fail(error);
+        }
+    }
+
+    tunnel::Socks5Reply reply;
+    if (!tunnelsock::startUdpAssociation(control, proxy, reply, error)) {
+        return fail(error);
+    }
+
+    tunnel::Target relay = reply.bound;
+    if (isZeroAddress(relay)) {
+        // Some proxies report 0.0.0.0 and expect the client to use the address
+        // it reached the proxy by.
+        const auto own = proxyTargetOf(proxy);
+        if (!own) return fail("the proxy returned an empty relay address");
+        relay = *own;
+    }
+
+    if (connectData) {
+        // The data socket has to talk to the relay. Re-map the relay address
+        // to the socket's family the same way the TCP tunnel maps the proxy.
+        sockaddr_storage relayAddress{};
+        TunnelLength relayLength = 0;
+        if (!tunnelsock::mapTargetForSocket(data, relay, relayAddress, relayLength)) {
+            return fail("the proxy's relay address has another address family than the UDP socket");
+        }
+        if (!tunnelsock::connectRaw(data, reinterpret_cast<const sockaddr*>(&relayAddress),
+                                    relayLength, error)) {
+            return fail("cannot connect the UDP socket to the proxy relay: " + error);
+        }
+    }
+
+    auto association = std::make_shared<UdpAssociation>();
+    association->control = control;
+    association->relay = relay;
+    association->connectedMode = connectData;
+    association->defaultTarget = defaultTarget;
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
+    log::info("UDP tunnel through the proxy established in {} ms (relay {})", milliseconds,
+              tunnel::hostPort(relay));
+    return association;
+}
+
+/// Sends one datagram through an existing association. Returns the number of
+/// payload bytes on success or a negative OS error code.
+long long sendThroughAssociation(TunnelSocket socket, UdpAssociation const& association,
+                                 void const* data, std::size_t len, int flags,
+                                 tunnel::Target const& target) {
+    const auto wrapped = tunnel::socks5UdpWrap(target, static_cast<const std::uint8_t*>(data), len);
+    if (association.connectedMode) {
+        const long long sent = rawSend(socket, wrapped.data(), wrapped.size(), flags);
+        return sent < 0 ? sent : static_cast<long long>(len);
+    }
+    sockaddr_storage relayAddress{};
+    TunnelLength relayLength = 0;
+    if (!tunnelsock::mapTargetForSocket(socket, association.relay, relayAddress, relayLength)) {
+        setConnectFailedError();
+        return kConnectFailed;
+    }
+    const long long sent = rawSendTo(socket, wrapped.data(), wrapped.size(), flags,
+                                     reinterpret_cast<const sockaddr*>(&relayAddress), relayLength);
+    return sent < 0 ? sent : static_cast<long long>(len);
+}
+
+/// Receives one datagram, unwrapping the SOCKS5 header. `from`/`fromlen` are
+/// the caller's `recvfrom` outputs and may be null for connected sockets.
+long long recvThroughAssociation(TunnelSocket socket, UdpAssociation const& association,
+                                 void* buffer, std::size_t len, int flags, sockaddr* from,
+                                 TunnelLength* fromlen) {
+    const bool wantSender = from != nullptr && fromlen != nullptr;
+    const bool peek = (flags & kUdpFlagsPeek) != 0;
+    std::vector<std::uint8_t> datagram(65536 + 64);
+    for (;;) {
+        long long got = 0;
+        if (wantSender) {
+            sockaddr_storage rawFrom{};
+            TunnelLength rawFromLength = sizeof(rawFrom);
+            got = rawRecvFrom(socket, datagram.data(), datagram.size(), flags,
+                              reinterpret_cast<sockaddr*>(&rawFrom), &rawFromLength);
+        } else {
+            got = rawRecv(socket, datagram.data(), datagram.size(), flags);
+        }
+        if (got <= 0) return got;
+
+        const auto parsed =
+            tunnel::socks5UdpUnwrap(datagram.data(), static_cast<std::size_t>(got));
+        if (!parsed) {
+            // A peek cannot discard a stray datagram, so it has to fail.
+            if (peek) return -1;
+            continue; // not a datagram from the relay; drop it
+        }
+
+        const std::size_t payload = static_cast<std::size_t>(got) - parsed->payloadOffset;
+        const std::size_t copyLen = std::min(payload, len);
+        if (copyLen > 0) std::memcpy(buffer, datagram.data() + parsed->payloadOffset, copyLen);
+
+        if (wantSender) {
+            sockaddr_storage mapped{};
+            TunnelLength mappedLength = 0;
+            if (tunnelsock::mapTargetForSocket(socket, parsed->sender, mapped, mappedLength)) {
+                const TunnelLength copySize =
+                    std::min<TunnelLength>(*fromlen, mappedLength);
+                std::memcpy(from, &mapped, static_cast<std::size_t>(copySize));
+                *fromlen = mappedLength;
+            } else {
+                *fromlen = 0;
+            }
+        }
+        return static_cast<long long>(copyLen);
+    }
+}
+
+/// Handles `connect` for UDP sockets: opens the association and points the
+/// socket at the relay. Returns a non-negative value on success.
+long long udpConnect(TunnelSocket socket, const sockaddr* name, TunnelLength namelen,
+                     TunnelProxy const& proxy) {
+    // Disconnect (AF_UNSPEC) or an address that is not an internet target.
+    const auto target = tunnelsock::targetFrom(name, namelen);
+    if (!target) {
+        closeUdpAssociation(socket);
+        return ::connect(socket, name, namelen);
+    }
+
+    if (!shouldTunnelUdp(*target, proxy)) {
+        closeUdpAssociation(socket);
+        return ::connect(socket, name, namelen);
+    }
+
+    if (proxy.kind != tunnel::Kind::Socks5) {
+        warnUdpThrottled(
+            "UDP cannot be tunnelled: it needs a SOCKS5 or SOCKS5H proxy; the configured proxy is "
+            "HTTP, so UDP connections to public addresses fail while tunnelling is on");
+        closeUdpAssociation(socket);
+        setConnectFailedError();
+        return kConnectFailed;
+    }
+
+    if (auto existing = findUdpAssociation(socket)) {
+        if (existing->connectedMode && existing->defaultTarget &&
+            tunnelsock::sameTarget(*existing->defaultTarget, *target)) {
+            return 0; // already connected to the relay for this destination
+        }
+        closeUdpAssociation(socket);
+    }
+
+    std::string error;
+    auto association = openUdpAssociation(socket, proxy, *target, true, error);
+    if (!association) {
+        log::warn("UDP tunnel to {} failed: {}", tunnel::hostPort(*target), error);
+        setConnectFailedError();
+        return kConnectFailed;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_udpMutex);
+        g_udpAssociations[socket] = std::move(association);
+    }
+    return 0;
+}
+
+/// Handles `send` (to == null) and `sendto`.
+long long udpSend(TunnelSocket socket, void const* data, std::size_t len, int flags,
+                  const sockaddr* to, TunnelLength tolen) {
+    if (auto association = findUdpAssociation(socket)) {
+        std::optional<tunnel::Target> target;
+        if (to && tolen > 0) target = tunnelsock::targetFrom(to, tolen);
+        if (!target) {
+            if (!association->defaultTarget) return rawSend(socket, data, len, flags);
+            target = *association->defaultTarget;
+        }
+        return sendThroughAssociation(socket, *association, data, len, flags, *target);
+    }
+
+    const bool hasDestination = to && tolen > 0;
+    TunnelProxy proxy;
+    const bool wanted = tunnelWanted(proxy);
+    const bool canTunnel = wanted && hasDestination && proxy.kind == tunnel::Kind::Socks5;
+    const auto target = canTunnel ? tunnelsock::targetFrom(to, tolen) : std::nullopt;
+
+    if (!canTunnel || !target || !shouldTunnelUdp(*target, proxy)) {
+        if (wanted && hasDestination && proxy.kind != tunnel::Kind::Socks5) {
+            const auto dest = tunnelsock::targetFrom(to, tolen);
+            if (dest && tunnel::isPublic(*dest)) {
+                warnUdpThrottled(
+                    "UDP cannot be tunnelled: it needs a SOCKS5 or SOCKS5H proxy; the configured "
+                    "proxy is HTTP, so UDP connections to public addresses fail while tunnelling "
+                    "is on");
+                setConnectFailedError();
+                return kConnectFailed;
+            }
+        }
+        if (!hasDestination) return rawSend(socket, data, len, flags);
+        return rawSendTo(socket, data, len, flags, to, tolen);
+    }
+
+    std::string error;
+    auto created = openUdpAssociation(socket, proxy, std::nullopt, false, error);
+    if (!created) {
+        log::warn("UDP tunnel to {} failed: {}", tunnel::hostPort(*target), error);
+        setConnectFailedError();
+        return kConnectFailed;
+    }
+    std::shared_ptr<UdpAssociation> association;
+    {
+        std::lock_guard<std::mutex> lock(g_udpMutex);
+        auto [it, inserted] = g_udpAssociations.emplace(socket, created);
+        association = it->second;
+    }
+    return sendThroughAssociation(socket, *association, data, len, flags, *target);
+}
+
+/// Handles `recv` (from == null) and `recvfrom`.
+long long udpRecv(TunnelSocket socket, void* buffer, std::size_t len, int flags, sockaddr* from,
+                  TunnelLength* fromlen) {
+    if (auto association = findUdpAssociation(socket)) {
+        return recvThroughAssociation(socket, *association, buffer, len, flags, from, fromlen);
+    }
+    return (from && fromlen) ? rawRecvFrom(socket, buffer, len, flags, from, fromlen)
+                             : rawRecv(socket, buffer, len, flags);
+}
 
 /// Stands in for `connect`: on Windows Globed's import of it is redirected,
 /// on Android its global offset table entry.
 int TUNNEL_CALL tunneledConnect(TunnelSocket socket, const sockaddr* name, TunnelLength namelen) {
     TunnelProxy proxy;
-    bool wanted = false;
-    {
-        std::lock_guard<std::mutex> lock(g_tunnelMutex);
-        wanted = g_tunnelState.active;
-        if (wanted) proxy = g_tunnelState.proxy;
+    const bool wanted = tunnelWanted(proxy);
+    if (wanted) {
+        try {
+            if (tunnelsock::socketType(socket) == SOCK_DGRAM) {
+                const long long result = udpConnect(socket, name, namelen, proxy);
+                if (result < 0) return kConnectFailed;
+                return static_cast<int>(result);
+            }
+        } catch (std::exception const& e) {
+            log::warn("UDP tunnel error: {}", e.what());
+            setConnectFailedError();
+            return kConnectFailed;
+        } catch (...) {
+            setConnectFailedError();
+            return kConnectFailed;
+        }
     }
 
     std::optional<tunnel::Target> target;
@@ -122,9 +516,59 @@ int TUNNEL_CALL tunneledConnect(TunnelSocket socket, const sockaddr* name, Tunne
 }
 
 #ifdef _WIN32
-/// Points Globed's `connect` import at `tunneledConnect`. That single pointer
-/// in Globed's import table is all that changes: no code is patched, and the
-/// game's own and other mods' sockets are not affected.
+int WINAPI tunneledSend(SOCKET s, const char* buf, int len, int flags) {
+    try {
+        return static_cast<int>(udpSend(s, buf, len > 0 ? static_cast<std::size_t>(len) : 0, flags,
+                                        nullptr, 0));
+    } catch (...) {
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+}
+
+int WINAPI tunneledRecv(SOCKET s, char* buf, int len, int flags) {
+    try {
+        return static_cast<int>(udpRecv(s, buf, len > 0 ? static_cast<std::size_t>(len) : 0, flags,
+                                        nullptr, nullptr));
+    } catch (...) {
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+}
+
+int WINAPI tunneledSendTo(SOCKET s, const char* buf, int len, int flags, const sockaddr* to,
+                          int tolen) {
+    try {
+        return static_cast<int>(udpSend(s, buf, len > 0 ? static_cast<std::size_t>(len) : 0, flags,
+                                        to, tolen));
+    } catch (...) {
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+}
+
+int WINAPI tunneledRecvFrom(SOCKET s, char* buf, int len, int flags, sockaddr* from,
+                            int* fromlen) {
+    try {
+        return static_cast<int>(udpRecv(s, buf, len > 0 ? static_cast<std::size_t>(len) : 0, flags,
+                                        from, fromlen));
+    } catch (...) {
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+}
+
+int WINAPI tunneledCloseSocket(SOCKET s) {
+    try {
+        closeUdpAssociation(s);
+    } catch (...) {
+    }
+    return ::closesocket(s);
+}
+
+/// Points Globed's imports at the detours. Those pointers in Globed's import
+/// table are all that change: no code is patched, and the game's own and other
+/// mods' sockets are not affected.
 bool installTunnelHook() {
     if (g_tunnelInstalled) return true;
     // Only a loaded binary has an import table; until then the loaded event
@@ -135,25 +579,65 @@ bool installTunnelHook() {
     const auto path = globed->getBinaryPath().native();
     const HMODULE module = GetModuleHandleW(path.c_str());
     const HMODULE winsock = GetModuleHandleW(L"ws2_32.dll");
-    FARPROC current = winsock ? GetProcAddress(winsock, "connect") : nullptr;
-    const auto result =
-        module && current
-            ? tunnelwin::replaceImport(module, "ws2_32.dll", "connect", 4,
-                                       reinterpret_cast<void*>(current),
-                                       reinterpret_cast<void*>(&tunneledConnect))
-            : tunnelwin::ImportPatch::NotFound;
-    if (result == tunnelwin::ImportPatch::NotFound) {
-        log::warn("Globed does not import connect the usual way, its TCP connections stay direct");
+    if (!module || !winsock) return false;
+
+    auto patch = [&](const char* name, unsigned short ordinal, void* replacement) {
+        FARPROC current = GetProcAddress(winsock, name);
+        return tunnelwin::replaceImport(module, "ws2_32.dll", nullptr, ordinal,
+                                        reinterpret_cast<void*>(current), replacement) ==
+               tunnelwin::ImportPatch::Patched;
+    };
+
+    if (!patch("connect", 4, reinterpret_cast<void*>(&tunneledConnect))) {
+        log::warn("Globed does not import connect the usual way, its connections stay direct");
         return false;
     }
+    const bool sendPatched = patch("send", 19, reinterpret_cast<void*>(&tunneledSend));
+    const bool recvPatched = patch("recv", 16, reinterpret_cast<void*>(&tunneledRecv));
+    const bool sendToPatched = patch("sendto", 20, reinterpret_cast<void*>(&tunneledSendTo));
+    const bool recvFromPatched =
+        patch("recvfrom", 17, reinterpret_cast<void*>(&tunneledRecvFrom));
+    patch("closesocket", 3, reinterpret_cast<void*>(&tunneledCloseSocket));
+
     g_tunnelInstalled = true;
-    log::info("Globed's TCP connections to public addresses go through the proxy");
+    log::info("Globed's connections to public addresses go through the proxy");
+    if (!(sendPatched && recvPatched && sendToPatched && recvFromPatched)) {
+        log::warn("Some UDP hooks could not be installed; UDP tunnelling may not work");
+    }
     return true;
 }
 #else
-/// Points Globed's global offset table entry for `connect` at the detour. As
-/// on Windows only that one pointer changes, no code is patched, and no other
-/// module in the process is affected.
+ssize_t tunneledSendTo(int s, const void* buf, std::size_t len, int flags, const sockaddr* to,
+                       socklen_t tolen) {
+    try {
+        return static_cast<ssize_t>(udpSend(s, buf, len, flags, to, tolen));
+    } catch (...) {
+        errno = ENOBUFS;
+        return -1;
+    }
+}
+
+ssize_t tunneledRecvFrom(int s, void* buf, std::size_t len, int flags, sockaddr* from,
+                         socklen_t* fromlen) {
+    try {
+        return static_cast<ssize_t>(udpRecv(s, buf, len, flags, from, fromlen));
+    } catch (...) {
+        errno = ENOBUFS;
+        return -1;
+    }
+}
+
+int tunneledClose(int s) {
+    try {
+        closeUdpAssociation(s);
+    } catch (...) {
+    }
+    return ::close(s);
+}
+
+/// Points Globed's global offset table entries at the detours. As on Windows
+/// only those pointers change, no code is patched, and no other module in the
+/// process is affected.
 bool installTunnelHook() {
     if (g_tunnelInstalled) return true;
     // Only a loaded library has a table; until then the loaded event calls
@@ -170,14 +654,22 @@ bool installTunnelHook() {
         return false;
     }
 
-    void* previous = tunnelposix::patchImport(
-        module, "connect", reinterpret_cast<void*>(&tunneledConnect));
-    if (!previous) {
-        log::warn("Globed does not import connect the usual way, its TCP connections stay direct");
+    if (!tunnelposix::patchImport(module, "connect",
+                                  reinterpret_cast<void*>(&tunneledConnect))) {
+        log::warn("Globed does not import connect the usual way, its connections stay direct");
         return false;
     }
+    const bool sendToPatched = tunnelposix::patchImport(
+        module, "sendto", reinterpret_cast<void*>(&tunneledSendTo));
+    const bool recvFromPatched = tunnelposix::patchImport(
+        module, "recvfrom", reinterpret_cast<void*>(&tunneledRecvFrom));
+    tunnelposix::patchImport(module, "close", reinterpret_cast<void*>(&tunneledClose));
+
     g_tunnelInstalled = true;
-    log::info("Globed's TCP connections to public addresses go through the proxy");
+    log::info("Globed's connections to public addresses go through the proxy");
+    if (!(sendToPatched && recvFromPatched)) {
+        log::warn("Some UDP hooks could not be installed; UDP tunnelling may not work");
+    }
     return true;
 }
 #endif
@@ -333,7 +825,7 @@ void refreshTunnel() {
         g_tunnelState.active = wanted && problem.empty();
         g_tunnelState.proxy = std::move(proxy);
     }
-    if (wanted && !problem.empty()) log::warn("TCP tunnelling is off: {}", problem);
+    if (wanted && !problem.empty()) log::warn("Tunnelling is off: {}", problem);
     if (wanted && problem.empty()) installTunnelHook();
 }
 #endif
