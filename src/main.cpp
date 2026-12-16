@@ -219,6 +219,14 @@ std::shared_ptr<UdpAssociation> openUdpAssociation(
         error = "cannot create the control socket";
         return nullptr;
     }
+    // Non-blocking: a lost SYN must not pin the caller (and with it an arc
+    // worker thread that also runs the game's HTTP requests) until the
+    // operating system gives up after about twenty seconds.
+    if (!tunnelsock::setNonBlocking(control, true)) {
+        tunnelsock::closeSocket(control);
+        error = "cannot make the control socket non-blocking";
+        return nullptr;
+    }
     auto fail = [&](std::string const& why) -> std::shared_ptr<UdpAssociation> {
         tunnelsock::closeSocket(control);
         error = why;

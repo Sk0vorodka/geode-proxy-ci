@@ -1,3 +1,7 @@
+# v0.6.1
+
+* The SOCKS5 UDP association's control connection is now non-blocking, so a lost connection attempt to the proxy fails within the 7 second limit instead of blocking the calling Globed worker for about 21 seconds. That stall could time out Geode's own web requests (including mod loading) and Globed's DNS while the tunnel was set up.
+
 # v0.6.0
 
 * The tunnel now covers UDP as well as TCP: with a SOCKS5 or SOCKS5H proxy, Globed's datagrams to public addresses (the official client's game transport, server pings) go through a SOCKS5 UDP association, and while the tunnel is on they never fall back to direct. UDP cannot go through an HTTP proxy; with an HTTP proxy type, UDP to public addresses fails while the tunnel is on.
